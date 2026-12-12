@@ -30,6 +30,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <string.h>
+#ifdef HAVE_SCSI_SG_H
+#include <scsi/sg.h>
+#endif
 #include <sys/stat.h>
 #ifdef HAVE_SYS_STATFS_H
 #include <sys/statfs.h>
@@ -634,6 +638,230 @@ static NTSTATUS get_shell_folder( void *args )
     return status;
 }
 
+static unsigned int pass_rd32( const unsigned char *p )
+{
+    unsigned int v;
+    memcpy( &v, p, sizeof(v) );
+    return v;
+}
+
+static void pass_wr32( unsigned char *p, unsigned int v )
+{
+    memcpy( p, &v, sizeof(v) );
+}
+
+/* Forward IOCTL_ATA_PASS_THROUGH(_DIRECT) and IOCTL_SCSI_PASS_THROUGH for
+ * disk devices to the Linux SG_IO interface. */
+static NTSTATUS disk_pass_through( void *args )
+{
+    struct disk_pass_params *params = args;
+    const unsigned char *in = params->input;
+    unsigned char *base = params->output;
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+    int fd;
+
+    params->ret_size = 0;
+    if (!params->unix_device || !in || !base) return STATUS_INVALID_PARAMETER;
+
+    fd = open( params->unix_device, O_RDWR );
+    if (fd < 0) fd = open( params->unix_device, O_RDONLY );
+    if (fd < 0) return errno_to_status( errno );
+
+#ifdef HAVE_SCSI_SG_H
+    if (params->code == IOCTL_SCSI_PASS_THROUGH)
+    {
+        sg_io_hdr_t cmd;
+        unsigned char cdb[16];
+        unsigned int cdb_len, sense_len, data_in, dlen, timeout, buf_off, sense_off, cdb_off;
+
+        if (params->wow64)
+        {
+            if (params->input_size < 44) goto done;
+            cdb_len = in[6]; sense_len = in[7]; data_in = in[8];
+            dlen = pass_rd32( in + 12 ); timeout = pass_rd32( in + 16 );
+            buf_off = pass_rd32( in + 20 ); sense_off = pass_rd32( in + 24 ); cdb_off = 28;
+        }
+        else
+        {
+            if (params->input_size < 52) goto done;
+            cdb_len = in[6]; sense_len = in[7]; data_in = in[8];
+            dlen = pass_rd32( in + 12 ); timeout = pass_rd32( in + 16 );
+            memcpy( &buf_off, in + 24, sizeof(buf_off) < 8 ? sizeof(buf_off) : 4 );
+            {
+                unsigned long long v = 0;
+                memcpy( &v, in + 24, 8 );
+                buf_off = (unsigned int)v;
+            }
+            sense_off = pass_rd32( in + 32 ); cdb_off = 36;
+        }
+        if (cdb_len > 16) goto done;
+        if (sense_len > 64) sense_len = 64;
+        if (dlen > 0 && buf_off < cdb_off + 16) goto done;
+        memcpy( cdb, in + cdb_off, cdb_len );
+
+        memset( &cmd, 0, sizeof(cmd) );
+        cmd.interface_id = 'S';
+        cmd.dxfer_len = dlen;
+        cmd.cmd_len = cdb_len;
+        cmd.cmdp = cdb;
+        cmd.mx_sb_len = sense_len;
+        cmd.timeout = timeout ? timeout * 1000 : 10000;
+        if (sense_len) cmd.sbp = base + sense_off;
+
+        switch (data_in)
+        {
+        case 1: /* SCSI_IOCTL_DATA_IN */
+            cmd.dxfer_direction = SG_DXFER_FROM_DEV;
+            cmd.dxferp = base + buf_off;
+            break;
+        case 0: /* SCSI_IOCTL_DATA_OUT */
+            cmd.dxfer_direction = SG_DXFER_TO_DEV;
+            cmd.dxferp = (void *)(base + buf_off);
+            break;
+        case 2: /* SCSI_IOCTL_DATA_UNSPECIFIED */
+            cmd.dxfer_direction = SG_DXFER_NONE;
+            break;
+        default:
+            goto done;
+        }
+        if (ioctl( fd, SG_IO, &cmd )) { status = errno_to_status( errno ); goto done; }
+        base[2] = cmd.status;
+        pass_wr32( base + 12, dlen - cmd.resid );
+        base[7] = (unsigned char)cmd.sb_len_wr;
+        params->ret_size = params->output_size;
+        status = STATUS_SUCCESS;
+    }
+    else if (params->code == IOCTL_ATA_PASS_THROUGH ||
+             params->code == IOCTL_ATA_PASS_THROUGH_DIRECT)
+    {
+        sg_io_hdr_t cmd;
+        unsigned char cdb[16];
+        unsigned char sense[64];
+        const unsigned char *curr, *prev;
+        unsigned char *prev_out;
+        unsigned int flags, dlen, timeout, ptr_off, prev_off, curr_off, hdr_size;
+        unsigned int is_direct = (params->code == IOCTL_ATA_PASS_THROUGH_DIRECT);
+        unsigned int to_dev, proto, tlen, extend;
+        unsigned char opcode;
+        void *data_ptr;
+
+        if (params->wow64)
+        {
+            ptr_off = 16; prev_off = 20; curr_off = 28; hdr_size = 36;
+        }
+        else if (is_direct)
+        {
+            ptr_off = 24; prev_off = 32; curr_off = 40; hdr_size = 48;
+        }
+        else
+        {
+            ptr_off = 16; prev_off = 20; curr_off = 28; hdr_size = 36;
+        }
+        if (params->input_size < hdr_size) goto done;
+        flags = in[2] | (in[3] << 8);
+        dlen = pass_rd32( in + 8 );
+        timeout = pass_rd32( in + 12 );
+        curr = in + curr_off;
+        prev = in + prev_off;
+        prev_out = base + prev_off;
+        opcode = curr[6];
+
+        if (is_direct)
+        {
+            if (params->wow64)
+                data_ptr = (void *)(ULONG_PTR)pass_rd32( in + ptr_off );
+            else
+            {
+                unsigned long long v = 0;
+                memcpy( &v, in + ptr_off, 8 );
+                data_ptr = (void *)(ULONG_PTR)v;
+            }
+        }
+        else
+            data_ptr = base + pass_rd32( in + ptr_off );
+
+        to_dev = ((flags & 3) == 3);
+        if (!dlen) proto = 3; /* non-data */
+        else if (to_dev) proto = (opcode == 0x35 || opcode == 0xCA) ? 11 : 5;
+        else proto = (opcode == 0x25 || opcode == 0xC8) ? 10 : 4;
+        tlen = dlen == 512 ? 1 : dlen == 1024 ? 2 : dlen ? 3 : 0;
+        extend = prev[0] | prev[1] | prev[2] | prev[3] | prev[4];
+
+        memset( cdb, 0, sizeof(cdb) );
+        if (extend)
+        {
+            /* ATA PASS-THROUGH (16): opcode 0x85 */
+            cdb[0] = 0x85;
+            cdb[1] = (proto << 1) | 1;
+            cdb[2] = tlen;
+            cdb[3] = prev[0]; cdb[4] = curr[0];
+            cdb[5] = prev[1]; cdb[6] = curr[1];
+            cdb[7] = prev[2]; cdb[8] = curr[2];
+            cdb[9] = prev[3]; cdb[10] = curr[3];
+            cdb[11] = prev[4]; cdb[12] = curr[4];
+            cdb[13] = curr[5]; cdb[14] = curr[6];
+            cdb[15] = 0x02; /* CK_COND */
+        }
+        else
+        {
+            /* ATA PASS-THROUGH (12): opcode 0xA1 */
+            cdb[0] = 0xA1;
+            cdb[1] = (proto << 1) | 1;
+            cdb[2] = tlen;
+            cdb[3] = curr[0]; cdb[4] = curr[1];
+            cdb[5] = curr[2]; cdb[6] = curr[3]; cdb[7] = curr[4];
+            cdb[8] = curr[5]; cdb[9] = curr[6];
+            cdb[11] = 0x02; /* CK_COND */
+        }
+
+        memset( &cmd, 0, sizeof(cmd) );
+        cmd.interface_id = 'S';
+        cmd.dxfer_len = dlen;
+        cmd.cmd_len = extend ? 16 : 12;
+        cmd.cmdp = cdb;
+        cmd.mx_sb_len = sizeof(sense);
+        cmd.sbp = sense;
+        cmd.timeout = timeout ? timeout * 1000 : 10000;
+        cmd.dxfer_direction = !dlen ? SG_DXFER_NONE : to_dev ? SG_DXFER_TO_DEV : SG_DXFER_FROM_DEV;
+        cmd.dxferp = data_ptr;
+
+        if (ioctl( fd, SG_IO, &cmd )) { status = errno_to_status( errno ); goto done; }
+
+        if (cmd.status != 0 && cmd.sb_len_wr >= 22)
+        {
+            unsigned int off;
+            for (off = 8; off + 1 < cmd.sb_len_wr; )
+            {
+                unsigned int dtype = sense[off];
+                unsigned int dlen2 = sense[off + 1];
+                if (dtype == 0x09 && dlen2 >= 12 && off + 14 <= cmd.sb_len_wr)
+                {
+                    /* ATA Status Return descriptor: +4 status, +5 error,
+                     * +6..+12 taskfile regs (features,count,lbal,lbam,lbah,device) */
+                    prev_out[0] = sense[off + 5];
+                    prev_out[1] = sense[off + 7];
+                    prev_out[2] = sense[off + 8];
+                    prev_out[3] = sense[off + 9];
+                    prev_out[4] = sense[off + 10];
+                    prev_out[5] = sense[off + 11];
+                    prev_out[6] = sense[off + 4];
+                    break;
+                }
+                if (!dlen2) break;
+                off += 2 + dlen2;
+            }
+        }
+        params->ret_size = hdr_size + (!to_dev && dlen ? dlen : 0);
+        if (params->ret_size > params->output_size) params->ret_size = params->output_size;
+        status = STATUS_SUCCESS;
+    }
+
+done:
+    close( fd );
+#endif
+    return status;
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     run_loop,
@@ -661,6 +889,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     write_credential,
     delete_credential,
     enumerate_credentials,
+    disk_pass_through,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );

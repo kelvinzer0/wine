@@ -2010,6 +2010,28 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
         FIXME("unsupported ioctl %#lx, returning success\n", irpsp->Parameters.DeviceIoControl.IoControlCode);
         status = STATUS_SUCCESS;
         break;
+    case IOCTL_SCSI_PASS_THROUGH:
+    case IOCTL_ATA_PASS_THROUGH:
+    case IOCTL_ATA_PASS_THROUGH_DIRECT:
+    {
+        struct disk_pass_params params;
+
+        params.unix_device = dev->unix_device;
+        params.code = irpsp->Parameters.DeviceIoControl.IoControlCode;
+        params.input = irp->AssociatedIrp.SystemBuffer;
+        params.output = irp->AssociatedIrp.SystemBuffer;
+        params.input_size = irpsp->Parameters.DeviceIoControl.InputBufferLength;
+        params.output_size = irpsp->Parameters.DeviceIoControl.OutputBufferLength;
+        params.ret_size = 0;
+#ifdef _WIN64
+        params.wow64 = IoIs32bitProcess( irp );
+#else
+        params.wow64 = FALSE;
+#endif
+        status = MOUNTMGR_CALL( disk_pass_through, &params );
+        irp->IoStatus.Information = params.ret_size;
+        break;
+    }
     default:
     {
         ULONG code = irpsp->Parameters.DeviceIoControl.IoControlCode;

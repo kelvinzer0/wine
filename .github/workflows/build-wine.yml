@@ -1,0 +1,63 @@
+name: Build Wine WoW64 (disk pass-through patch)
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential flex bison gettext pkg-config \
+            gcc-multilib libc6-dev-i386 \
+            libfreetype-dev libpng-dev libx11-dev libxext-dev \
+            libxcursor-dev libxrandr-dev libxrender-dev libxi-dev \
+            libxcomposite-dev libgl-dev libglu1-mesa-dev libegl1-mesa-dev \
+            libasound2-dev libpulse-dev libdbus-1-dev libudev-dev \
+            libxml2-dev libgnutls28-dev libcups2-dev libpcsclite-dev \
+            libxslt1-dev libldap2-dev libvulkan-dev libcap-dev \
+            libtiff-dev libjpeg-turbo8-dev libopencl-dev ocl-icd-opencl-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols \
+            libzstd-dev libmpg123-dev libsdl2-dev spirv-tools spirv-headers
+          sudo apt-get install -y -qq --no-install-recommends \
+            libfreetype6-dev:i386 libpng-dev:i386 libx11-dev:i386 \
+            libxext-dev:i386 libxcursor-dev:i386 libxrandr-dev:i386 \
+            libxrender-dev:i386 libxi-dev:i386 libxcomposite-dev:i386 \
+            libgl1-mesa-dev:i386 libglu1-mesa-dev:i386 libosmesa6-dev:i386 \
+            libasound2-dev:i386 libpulse-dev:i386 libdbus-1-dev:i386 \
+            libudev-dev:i386 libxml2-dev:i386 libgnutls28-dev:i386 \
+            libcups2-dev:i386 libpcsclite-dev:i386 libxslt1-dev:i386 \
+            libldap2-dev:i386 libvulkan-dev:i386 libcap-dev:i386 \
+            libtiff-dev:i386 libjpeg-turbo8-dev:i386 libopencl-dev:i386 \
+            ocl-icd-opencl-dev:i386 libxkbcommon-dev:i386 \
+            libwayland-dev:i386 libzstd-dev:i386 libmpg123-dev:i386 \
+            libsdl2-dev:i386 || true
+
+      - name: Configure
+        run: |
+          ./configure --prefix=/opt/wine-patched --enable-archs=i386,x86_64 --disable-tests
+
+      - name: Build
+        run: make -j$(nproc)
+
+      - name: Install to staging
+        run: |
+          make install DESTDIR=$PWD/stage
+          tar -czf wine-patched.tar.gz -C stage opt
+          ls -lh wine-patched.tar.gz
+          stage/opt/wine-patched/bin/wine --version || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wine-patched
+          path: wine-patched.tar.gz
+          retention-days: 14

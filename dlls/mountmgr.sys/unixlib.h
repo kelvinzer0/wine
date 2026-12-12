@@ -141,6 +141,18 @@ struct cdrom_ioctl_params
     int wow64;
 };
 
+struct disk_pass_params
+{
+    const char *unix_device;
+    unsigned int code;
+    const void *input;
+    void *output;
+    unsigned int input_size;
+    unsigned int output_size;
+    unsigned int ret_size;
+    int wow64;
+};
+
 struct dismount_params
 {
     char *unix_device;
@@ -212,6 +224,7 @@ enum mountmgr_funcs
     unix_write_credential,
     unix_delete_credential,
     unix_enumerate_credentials,
+    unix_disk_pass_through,
     unix_funcs_count
 };
 
