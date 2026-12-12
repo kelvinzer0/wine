@@ -663,9 +663,24 @@ static NTSTATUS disk_pass_through( void *args )
     params->ret_size = 0;
     if (!params->unix_device || !in || !base) return STATUS_INVALID_PARAMETER;
 
-    fd = open( params->unix_device, O_RDWR );
-    if (fd < 0) fd = open( params->unix_device, O_RDONLY );
-    if (fd < 0) return errno_to_status( errno );
+    /* Keep the device open between ioctls: repeatedly closing/reopening it
+     * can reset the controller's download-stream state between the header,
+     * payload and jump transfers of a multi-transfer download. */
+    {
+        static int cached_fd = -1;
+        static char cached_path[256];
+
+        if (cached_fd < 0 || strcmp( cached_path, params->unix_device ))
+        {
+            if (cached_fd >= 0) close( cached_fd );
+            cached_fd = open( params->unix_device, O_RDWR );
+            if (cached_fd < 0) cached_fd = open( params->unix_device, O_RDONLY );
+            if (cached_fd < 0) return errno_to_status( errno );
+            strncpy( cached_path, params->unix_device, sizeof(cached_path) - 1 );
+            cached_path[sizeof(cached_path) - 1] = 0;
+        }
+        fd = cached_fd;
+    }
 
 #ifdef HAVE_SCSI_SG_H
     if (params->code == IOCTL_SCSI_PASS_THROUGH)
@@ -857,7 +872,7 @@ static NTSTATUS disk_pass_through( void *args )
     }
 
 done:
-    close( fd );
+    /* fd stays cached open across ioctls (see above) */
 #endif
     return status;
 }
