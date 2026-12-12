@@ -780,7 +780,7 @@ static NTSTATUS disk_pass_through( void *args )
         else
             data_ptr = base + pass_rd32( in + ptr_off );
 
-        to_dev = ((flags & 3) == 3);
+        to_dev = (flags & 4) != 0; /* ATA_FLAGS_DATA_OUT; DATA_IN is bit 1 */
         if (!dlen) proto = 3; /* non-data */
         else if (to_dev) proto = (opcode == 0x35 || opcode == 0xCA) ? 11 : 5;
         else proto = (opcode == 0x25 || opcode == 0xC8) ? 10 : 4;

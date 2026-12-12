@@ -5400,13 +5400,24 @@ static BOOL ata_pass_through_direct_completion( void *user, ULONG_PTR *info, uns
                 const ATA_PASS_THROUGH_DIRECT32 *orig_input = async->orig_input;
                 ATA_PASS_THROUGH_DIRECT32 *orig_output = async->orig_output;
                 const ATA_PASS_THROUGH32 *output = async->buffer;
-                ULONG data_buffer = orig_input->DataBuffer;
+                const unsigned char *raw_in = async->orig_input;
+                unsigned char *raw_out = async->orig_output;
+                unsigned int w16, w20, databuf;
+                int databuf_off, prev_off, curr_off;
 
-                memcpy( orig_output, output, sizeof(*orig_output) );
-                orig_output->DataBuffer = data_buffer;
-                if ((output->AtaFlags & 3) == 2)
+                memcpy( &w16, raw_in + 16, 4 );
+                memcpy( &w20, raw_in + 20, 4 );
+                databuf_off = (w16 == 0 && w20 != 0) ? 20 : 16;
+                prev_off = databuf_off == 20 ? 24 : 20;
+                curr_off = databuf_off == 20 ? 32 : 28;
+                memcpy( &databuf, raw_in + databuf_off, 4 );
+
+                memcpy( raw_out, output, 16 ); /* Length..TimeOutValue */
+                memcpy( raw_out + prev_off, output->PreviousTaskFile, 8 );
+                memcpy( raw_out + curr_off, output->CurrentTaskFile, 8 );
+                if ((output->AtaFlags & 2) && !(output->AtaFlags & 4) && databuf)
                 {
-                    memcpy( UlongToPtr(data_buffer), (char *)output + output->DataBufferOffset,
+                    memcpy( UlongToPtr(databuf), (char *)output + output->DataBufferOffset,
                             output->DataTransferLength );
                     *info = sizeof(*orig_output) + output->DataTransferLength;
                 }
@@ -5431,7 +5442,7 @@ static BOOL ata_pass_through_direct_completion( void *user, ULONG_PTR *info, uns
                 memcpy( orig_output->PreviousTaskFile, output->PreviousTaskFile, 8 );
                 memcpy( orig_output->CurrentTaskFile, output->CurrentTaskFile, 8 );
                 orig_output->DataBuffer = (ULONG_PTR)data_buffer;
-                if ((output->AtaFlags & 3) == 2)
+                if ((output->AtaFlags & 2) && !(output->AtaFlags & 4) && data_buffer)
                 {
                     memcpy( data_buffer, (char *)output + output->DataBufferOffset,
                             output->DataTransferLength );
@@ -5779,11 +5790,27 @@ static NTSTATUS ioctl_ata_pass_through_direct( HANDLE handle, HANDLE event,
         }
         async->buffer = input;
 
-        memcpy( input, in_direct, sizeof(*input) );
-        input->DataBufferOffset = sizeof(*input);
-        if ((in_direct->AtaFlags & 3) == 3 && in_direct->DataTransferLength)
-            memcpy( (char *)input + input->DataBufferOffset, UlongToPtr( in_direct->DataBuffer ),
-                    in_direct->DataTransferLength );
+        {
+            const unsigned char *raw = in_buffer;
+            unsigned int w16, w20, databuf;
+            int databuf_off, prev_off, curr_off;
+
+            memcpy( &w16, raw + 16, 4 );
+            memcpy( &w20, raw + 20, 4 );
+            databuf_off = (w16 == 0 && w20 != 0) ? 20 : 16;
+            prev_off = databuf_off == 20 ? 24 : 20;
+            curr_off = databuf_off == 20 ? 32 : 28;
+            memcpy( &databuf, raw + databuf_off, 4 );
+            TRACE( "ata_pt_direct wow64 layout databuf_off=%d w16=%08x w20=%08x databuf=%08lx\n",
+                   databuf_off, w16, w20, (unsigned long)databuf );
+            memcpy( input, in_direct, 16 ); /* Length..TimeOutValue: same offsets in both layouts */
+            memcpy( input->PreviousTaskFile, raw + prev_off, 8 );
+            memcpy( input->CurrentTaskFile, raw + curr_off, 8 );
+            input->DataBufferOffset = sizeof(*input);
+            if ((in_direct->AtaFlags & 4) && in_direct->DataTransferLength && databuf)
+                memcpy( (char *)input + input->DataBufferOffset, UlongToPtr( databuf ),
+                        in_direct->DataTransferLength );
+        }
     }
     else
     {
@@ -5813,7 +5840,7 @@ static NTSTATUS ioctl_ata_pass_through_direct( HANDLE handle, HANDLE event,
         input->DataBufferOffset = sizeof(*input);
         memcpy( input->PreviousTaskFile, in_direct->PreviousTaskFile, 8 );
         memcpy( input->CurrentTaskFile, in_direct->CurrentTaskFile, 8 );
-        if ((in_direct->AtaFlags & 3) == 3 && in_direct->DataTransferLength)
+        if ((in_direct->AtaFlags & 4) && in_direct->DataTransferLength && in_direct->DataBuffer)
             memcpy( (char *)input + input->DataBufferOffset, in_direct->DataBuffer,
                     in_direct->DataTransferLength );
     }
