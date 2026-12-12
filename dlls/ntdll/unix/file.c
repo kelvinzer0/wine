@@ -5258,6 +5258,66 @@ typedef struct _SCSI_PASS_THROUGH_DIRECT32
     UCHAR Cdb[16];
 } SCSI_PASS_THROUGH_DIRECT32;
 
+typedef struct _ATA_PASS_THROUGH32
+{
+    USHORT Length;
+    USHORT AtaFlags;
+    UCHAR PathId;
+    UCHAR TargetId;
+    UCHAR Lun;
+    UCHAR Reserved1;
+    ULONG DataTransferLength;
+    ULONG TimeOutValue;
+    ULONG DataBufferOffset;
+    UCHAR PreviousTaskFile[8];
+    UCHAR CurrentTaskFile[8];
+} ATA_PASS_THROUGH32;
+
+typedef struct _ATA_PASS_THROUGH_DIRECT32
+{
+    USHORT Length;
+    USHORT AtaFlags;
+    UCHAR PathId;
+    UCHAR TargetId;
+    UCHAR Lun;
+    UCHAR Reserved1;
+    ULONG DataTransferLength;
+    ULONG TimeOutValue;
+    ULONG DataBuffer;
+    UCHAR PreviousTaskFile[8];
+    UCHAR CurrentTaskFile[8];
+} ATA_PASS_THROUGH_DIRECT32;
+
+typedef struct _ATA_PASS_THROUGH64
+{
+    USHORT Length;
+    USHORT AtaFlags;
+    UCHAR PathId;
+    UCHAR TargetId;
+    UCHAR Lun;
+    UCHAR Reserved1;
+    ULONG DataTransferLength;
+    ULONG TimeOutValue;
+    ULONG DataBufferOffset;
+    UCHAR PreviousTaskFile[8];
+    UCHAR CurrentTaskFile[8];
+} ATA_PASS_THROUGH64;
+
+typedef struct _ATA_PASS_THROUGH_DIRECT64
+{
+    USHORT Length;
+    USHORT AtaFlags;
+    UCHAR PathId;
+    UCHAR TargetId;
+    UCHAR Lun;
+    UCHAR Reserved1;
+    ULONG DataTransferLength;
+    ULONG TimeOutValue;
+    ULONG_PTR DataBuffer;
+    UCHAR PreviousTaskFile[8];
+    UCHAR CurrentTaskFile[8];
+} ATA_PASS_THROUGH_DIRECT64;
+
 /* special callback for IOCTL_SCSI_PASS_THROUGH_DIRECT irp completion */
 static BOOL scsi_pass_through_direct_completion( void *user, ULONG_PTR *info, unsigned int *status )
 {
@@ -5308,6 +5368,75 @@ static BOOL scsi_pass_through_direct_completion( void *user, ULONG_PTR *info, un
                 memcpy( data_buffer, (char *)output + output->DataBufferOffset, output->DataTransferLength );
                 if (orig_output->SenseInfoLength)
                     *info = orig_output->SenseInfoOffset + orig_output->SenseInfoLength;
+                else
+                    *info = sizeof(*orig_output);
+            }
+        }
+    }
+
+    release_fileio( &async->io );
+    return TRUE;
+}
+
+/* special callback for IOCTL_ATA_PASS_THROUGH_DIRECT irp completion */
+static BOOL ata_pass_through_direct_completion( void *user, ULONG_PTR *info, unsigned int *status )
+{
+    struct async_scsi_pass_through_direct *async = user;
+
+    if (*status == STATUS_ALERTED)
+    {
+        SERVER_START_REQ( get_async_result )
+        {
+            req->user_arg = wine_server_client_ptr( async );
+            wine_server_set_reply( req, async->buffer, async->size );
+            *status = wine_server_call( req );
+        }
+        SERVER_END_REQ;
+
+        if (!NT_ERROR(*status))
+        {
+            if (in_wow64_call())
+            {
+                const ATA_PASS_THROUGH_DIRECT32 *orig_input = async->orig_input;
+                ATA_PASS_THROUGH_DIRECT32 *orig_output = async->orig_output;
+                const ATA_PASS_THROUGH32 *output = async->buffer;
+                ULONG data_buffer = orig_input->DataBuffer;
+
+                memcpy( orig_output, output, sizeof(*orig_output) );
+                orig_output->DataBuffer = data_buffer;
+                if ((output->AtaFlags & 3) == 2)
+                {
+                    memcpy( UlongToPtr(data_buffer), (char *)output + output->DataBufferOffset,
+                            output->DataTransferLength );
+                    *info = sizeof(*orig_output) + output->DataTransferLength;
+                }
+                else
+                    *info = sizeof(*orig_output);
+            }
+            else
+            {
+                const ATA_PASS_THROUGH_DIRECT64 *orig_input = async->orig_input;
+                ATA_PASS_THROUGH_DIRECT64 *orig_output = async->orig_output;
+                const ATA_PASS_THROUGH64 *output = async->buffer;
+                void *data_buffer = orig_input->DataBuffer;
+
+                orig_output->Length = output->Length;
+                orig_output->AtaFlags = output->AtaFlags;
+                orig_output->PathId = output->PathId;
+                orig_output->TargetId = output->TargetId;
+                orig_output->Lun = output->Lun;
+                orig_output->Reserved1 = output->Reserved1;
+                orig_output->DataTransferLength = output->DataTransferLength;
+                orig_output->TimeOutValue = output->TimeOutValue;
+                memcpy( orig_output->PreviousTaskFile, output->PreviousTaskFile, 8 );
+                memcpy( orig_output->CurrentTaskFile, output->CurrentTaskFile, 8 );
+                orig_output->DataBuffer = (ULONG_PTR)data_buffer;
+                if ((output->AtaFlags & 3) == 2)
+                {
+                    memcpy( data_buffer, (char *)output + output->DataBufferOffset,
+                            output->DataTransferLength );
+                    *info = sizeof(*orig_output) + output->DataTransferLength;
+                }
                 else
                     *info = sizeof(*orig_output);
             }
@@ -5613,6 +5742,94 @@ static NTSTATUS ioctl_scsi_pass_through_direct( HANDLE handle, HANDLE event,
     return status;
 }
 
+/* IOCTL_ATA_PASS_THROUGH_DIRECT has a pointer in it, so we convert it to
+ * IOCTL_ATA_PASS_THROUGH */
+static NTSTATUS ioctl_ata_pass_through_direct( HANDLE handle, HANDLE event,
+                                               PIO_APC_ROUTINE apc, void *apc_context,
+                                               IO_STATUS_BLOCK *io,
+                                               const void *in_buffer, UINT in_size,
+                                               void *out_buffer, UINT out_size )
+{
+    struct async_scsi_pass_through_direct *async;
+    struct async_fileio *fileio;
+    unsigned int status;
+    HANDLE wait_handle;
+    ULONG options;
+
+    if (!(fileio = alloc_fileio( sizeof(*async), ata_pass_through_direct_completion )))
+        return STATUS_NO_MEMORY;
+    async = CONTAINING_RECORD( fileio, struct async_scsi_pass_through_direct, io );
+    async->orig_input = in_buffer;
+    async->orig_output = out_buffer;
+
+    if (in_wow64_call())
+    {
+        const ATA_PASS_THROUGH_DIRECT32 *in_direct = in_buffer;
+        ATA_PASS_THROUGH32 *input;
+
+        async->size = sizeof(*input) + in_direct->DataTransferLength;
+        if (!(input = malloc( async->size )))
+        {
+            free( fileio );
+            return STATUS_NO_MEMORY;
+        }
+        async->buffer = input;
+
+        memcpy( input, in_direct, sizeof(*input) );
+        input->DataBufferOffset = sizeof(*input);
+        if ((in_direct->AtaFlags & 3) == 3 && in_direct->DataTransferLength)
+            memcpy( (char *)input + input->DataBufferOffset, UlongToPtr( in_direct->DataBuffer ),
+                    in_direct->DataTransferLength );
+    }
+    else
+    {
+        const ATA_PASS_THROUGH_DIRECT64 *in_direct = in_buffer;
+        ATA_PASS_THROUGH64 *input;
+
+        async->size = sizeof(*input) + in_direct->DataTransferLength;
+        if (!(input = malloc( async->size )))
+        {
+            free( fileio );
+            return STATUS_NO_MEMORY;
+        }
+        async->buffer = input;
+
+        input->Length = in_direct->Length;
+        input->AtaFlags = in_direct->AtaFlags;
+        input->PathId = in_direct->PathId;
+        input->TargetId = in_direct->TargetId;
+        input->Lun = in_direct->Lun;
+        input->Reserved1 = in_direct->Reserved1;
+        input->DataTransferLength = in_direct->DataTransferLength;
+        input->TimeOutValue = in_direct->TimeOutValue;
+        input->DataBufferOffset = sizeof(*input);
+        memcpy( input->PreviousTaskFile, in_direct->PreviousTaskFile, 8 );
+        memcpy( input->CurrentTaskFile, in_direct->CurrentTaskFile, 8 );
+        if ((in_direct->AtaFlags & 3) == 3 && in_direct->DataTransferLength)
+            memcpy( (char *)input + input->DataBufferOffset, in_direct->DataBuffer,
+                    in_direct->DataTransferLength );
+    }
+
+    SERVER_START_REQ( ioctl )
+    {
+        req->code        = IOCTL_ATA_PASS_THROUGH;
+        req->async       = server_async( handle, fileio, event, apc, apc_context, iosb_client_ptr(io) );
+        wine_server_add_data( req, async->buffer, async->size );
+        wine_server_set_reply( req, async->buffer, async->size );
+        status = wine_server_call( req );
+        wait_handle = wine_server_ptr_handle( reply->wait );
+        options     = reply->options;
+        if (wait_handle && status != STATUS_PENDING)
+            set_sync_iosb( io, status, wine_server_reply_size( reply ), options );
+    }
+    SERVER_END_REQ;
+
+    if (status != STATUS_PENDING) free( async );
+
+    if (wait_handle) status = wait_async( wait_handle, (options & FILE_SYNCHRONOUS_IO_ALERT) );
+    return status;
+}
+
 /* do an ioctl call through the server */
 static NTSTATUS server_ioctl_file( HANDLE handle, HANDLE event,
                                    PIO_APC_ROUTINE apc, PVOID apc_context,
@@ -5627,6 +5844,9 @@ static NTSTATUS server_ioctl_file( HANDLE handle, HANDLE event,
 
     if (code == IOCTL_SCSI_PASS_THROUGH_DIRECT)
         return ioctl_scsi_pass_through_direct( handle, event, apc, apc_context, io, in_buffer, in_size, out_buffer, out_size );
+
+    if (code == IOCTL_ATA_PASS_THROUGH_DIRECT)
+        return ioctl_ata_pass_through_direct( handle, event, apc, apc_context, io, in_buffer, in_size, out_buffer, out_size );
 
     if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
         return STATUS_NO_MEMORY;
