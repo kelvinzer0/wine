@@ -15,7 +15,10 @@ jobs:
       - name: Install dependencies
         run: |
           sudo dpkg --add-architecture i386
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm.list
           sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-20 lld-20 || echo "LLVM 20 install failed, falling back to distro clang"
           PKGS="build-essential flex bison gettext pkg-config \
             gcc-multilib libc6-dev-i386 \
             libfreetype-dev libpng-dev libx11-dev libxext-dev \
@@ -45,9 +48,9 @@ jobs:
 
       - name: Configure
         run: |
-          if command -v clang-19 >/dev/null; then export CC=clang-19 CXX=clang++-19; fi
-          clang --version || true
-          ./configure --prefix=/opt/wine-patched --enable-archs=i386,x86_64 --disable-tests --disable-vcruntime140 --disable-msvcp140 --disable-concrt140 --disable-vccorlib140
+          if command -v clang-20 >/dev/null; then export CC=clang-20 CXX=clang++-20; fi
+          $CC --version || clang --version || true
+          ./configure --prefix=/opt/wine-patched --enable-archs=i386,x86_64 --disable-tests
 
       - name: Build
         run: make -j$(nproc)
