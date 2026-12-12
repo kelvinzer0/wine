@@ -9,6 +9,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache-home
+      CCACHE_MAXSIZE: 4G
+      CCACHE_COMPRESS: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -40,17 +44,37 @@ jobs:
             libmpg123-dev:i386 libsdl2-dev:i386 \
             gcc-mingw-w64-i686 gcc-mingw-w64-x86-64 \
             g++-mingw-w64-i686 g++-mingw-w64-x86-64 \
-            clang lld autoconf"
+            clang lld autoconf ccache"
           for p in $PKGS; do
             sudo apt-get install -y -qq --no-install-recommends "$p" || echo "optional missing: $p"
           done
 
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache-home
+          key: wine-ccache-${{ hashFiles('configure.ac', 'dlls/mountmgr.sys/**', 'dlls/ntdll/unix/file.c') }}
+          restore-keys: |
+            wine-ccache-
+
       - name: Configure
         run: |
+          mkdir -p "$CCACHE_DIR" "$HOME/ccbin"
+          for t in gcc g++ clang clang++ i686-w64-mingw32-gcc i686-w64-mingw32-g++ x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++; do
+            if command -v ccache >/dev/null && command -v "$t" >/dev/null; then ln -sf "$(command -v ccache)" "$HOME/ccbin/$t"; fi
+          done
+          echo "$HOME/ccbin" >> $GITHUB_PATH
+          export PATH="$HOME/ccbin:$PATH"
+          ccache --version | head -n 1 || true
           i686-w64-mingw32-gcc --version | head -n 1
           x86_64-w64-mingw32-gcc --version | head -n 1
           ./configure --prefix=/opt/wine-patched --enable-archs=i386,x86_64 --with-mingw --disable-tests || \
           ./configure --prefix=/opt/wine-patched --with-mingw --disable-tests
+          ccache --zero-stats || true
+
+      - name: Show cache stats
+        if: always()
+        run: ccache --show-stats || true
 
       - name: Build
         run: make -j$(nproc)
