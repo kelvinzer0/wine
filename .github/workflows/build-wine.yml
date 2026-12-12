@@ -16,8 +16,7 @@ jobs:
         run: |
           sudo dpkg --add-architecture i386
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            build-essential flex bison gettext pkg-config \
+          PKGS="build-essential flex bison gettext pkg-config \
             gcc-multilib libc6-dev-i386 \
             libfreetype-dev libpng-dev libx11-dev libxext-dev \
             libxcursor-dev libxrandr-dev libxrender-dev libxi-dev \
@@ -25,22 +24,23 @@ jobs:
             libasound2-dev libpulse-dev libdbus-1-dev libudev-dev \
             libxml2-dev libgnutls28-dev libcups2-dev libpcsclite-dev \
             libxslt1-dev libldap2-dev libvulkan-dev libcap-dev \
-            libtiff-dev libjpeg-turbo8-dev libopencl-dev ocl-icd-opencl-dev \
+            libtiff-dev libjpeg-turbo8-dev ocl-icd-opencl-dev \
             libxkbcommon-dev libwayland-dev wayland-protocols \
-            libzstd-dev libmpg123-dev libsdl2-dev spirv-tools spirv-headers
-          sudo apt-get install -y -qq --no-install-recommends \
+            libzstd-dev libmpg123-dev libsdl2-dev spirv-tools spirv-headers \
             libfreetype6-dev:i386 libpng-dev:i386 libx11-dev:i386 \
             libxext-dev:i386 libxcursor-dev:i386 libxrandr-dev:i386 \
             libxrender-dev:i386 libxi-dev:i386 libxcomposite-dev:i386 \
-            libgl1-mesa-dev:i386 libglu1-mesa-dev:i386 libosmesa6-dev:i386 \
-            libasound2-dev:i386 libpulse-dev:i386 libdbus-1-dev:i386 \
-            libudev-dev:i386 libxml2-dev:i386 libgnutls28-dev:i386 \
-            libcups2-dev:i386 libpcsclite-dev:i386 libxslt1-dev:i386 \
-            libldap2-dev:i386 libvulkan-dev:i386 libcap-dev:i386 \
-            libtiff-dev:i386 libjpeg-turbo8-dev:i386 libopencl-dev:i386 \
-            ocl-icd-opencl-dev:i386 libxkbcommon-dev:i386 \
-            libwayland-dev:i386 libzstd-dev:i386 libmpg123-dev:i386 \
-            libsdl2-dev:i386 || true
+            libgl-dev:i386 libglu1-mesa-dev:i386 libasound2-dev:i386 \
+            libpulse-dev:i386 libdbus-1-dev:i386 libudev-dev:i386 \
+            libxml2-dev:i386 libgnutls28-dev:i386 libcups2-dev:i386 \
+            libpcsclite-dev:i386 libxslt1-dev:i386 libldap2-dev:i386 \
+            libvulkan-dev:i386 libcap-dev:i386 libtiff-dev:i386 \
+            libjpeg-turbo8-dev:i386 ocl-icd-opencl-dev:i386 \
+            libxkbcommon-dev:i386 libwayland-dev:i386 libzstd-dev:i386 \
+            libmpg123-dev:i386 libsdl2-dev:i386"
+          for p in $PKGS; do
+            sudo apt-get install -y -qq --no-install-recommends "$p" || echo "optional missing: $p"
+          done
 
       - name: Configure
         run: |
