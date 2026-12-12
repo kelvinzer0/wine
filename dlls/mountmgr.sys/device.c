@@ -19,6 +19,7 @@
  */
 
 #include <assert.h>
+#include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -2015,8 +2016,42 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
     case IOCTL_ATA_PASS_THROUGH_DIRECT:
     {
         struct disk_pass_params params;
+        const char *unixdev = dev->unix_device;
+        char *derived = NULL;
 
-        params.unix_device = dev->unix_device;
+        /* Whole-disk devices have no unix_device of their own; derive it
+         * from an associated volume's partition device path. */
+        if (!unixdev)
+        {
+            struct volume *vol;
+            LIST_FOR_EACH_ENTRY( vol, &volumes_list, struct volume, entry )
+            {
+                const char *cand;
+                if (!vol->device || !(cand = vol->device->unix_device)) continue;
+                if (vol->device->devnum.DeviceNumber != dev->devnum.DeviceNumber) continue;
+                if (strncmp( cand, "/dev/sd", 7 ) && strncmp( cand, "/dev/nvme", 9 ) &&
+                    strncmp( cand, "/dev/mmcblk", 11 )) continue;
+                derived = strdup( cand );
+                break;
+            }
+            if (derived)
+            {
+                char *end = derived + strlen(derived);
+                if (strstr( derived, "nvme" ) || strstr( derived, "mmcblk" ))
+                {
+                    char *p = end;
+                    while (p > derived && isdigit((unsigned char)p[-1])) p--;
+                    if (p > derived && p[-1] == 'p') *--p = 0;
+                }
+                else
+                {
+                    while (end > derived && isdigit((unsigned char)end[-1])) *--end = 0;
+                }
+                unixdev = derived;
+            }
+        }
+
+        params.unix_device = unixdev;
         params.code = irpsp->Parameters.DeviceIoControl.IoControlCode;
         params.input = irp->AssociatedIrp.SystemBuffer;
         params.output = irp->AssociatedIrp.SystemBuffer;
@@ -2030,6 +2065,7 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
 #endif
         status = MOUNTMGR_CALL( disk_pass_through, &params );
         irp->IoStatus.Information = params.ret_size;
+        free( derived );
         break;
     }
     default:
