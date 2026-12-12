@@ -676,8 +676,12 @@ static NTSTATUS disk_pass_through( void *args )
             cached_fd = open( params->unix_device, O_RDWR );
             if (cached_fd < 0) cached_fd = open( params->unix_device, O_RDONLY );
             if (cached_fd < 0) return errno_to_status( errno );
-            strncpy( cached_path, params->unix_device, sizeof(cached_path) - 1 );
-            cached_path[sizeof(cached_path) - 1] = 0;
+            {
+                size_t len = strlen( params->unix_device );
+                if (len >= sizeof(cached_path)) len = sizeof(cached_path) - 1;
+                memcpy( cached_path, params->unix_device, len );
+                cached_path[len] = 0;
+            }
         }
         fd = cached_fd;
     }
