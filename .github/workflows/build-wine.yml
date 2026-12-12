@@ -82,6 +82,7 @@ jobs:
       - name: Install to staging
         run: |
           make install DESTDIR=$PWD/stage
+          find stage -type f \( -name '*.so' -o -name '*.dll' -o -name '*.sys' -o -name '*.exe' \) -exec strip {} + 2>/dev/null || true
           tar -czf wine-patched.tar.gz -C stage opt
           ls -lh wine-patched.tar.gz
           stage/opt/wine-patched/bin/wine --version || true

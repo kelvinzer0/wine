@@ -5767,6 +5767,10 @@ static NTSTATUS ioctl_ata_pass_through_direct( HANDLE handle, HANDLE event,
         const ATA_PASS_THROUGH_DIRECT32 *in_direct = in_buffer;
         ATA_PASS_THROUGH32 *input;
 
+        TRACE( "ata_pt_direct wow64 flags=%04x dlen=%lu databuf=%08lx timeout=%lu insize=%u\n",
+               in_direct->AtaFlags, in_direct->DataTransferLength,
+               (unsigned long)in_direct->DataBuffer, in_direct->TimeOutValue, in_size );
+
         async->size = sizeof(*input) + in_direct->DataTransferLength;
         if (!(input = malloc( async->size )))
         {
@@ -5785,6 +5789,10 @@ static NTSTATUS ioctl_ata_pass_through_direct( HANDLE handle, HANDLE event,
     {
         const ATA_PASS_THROUGH_DIRECT64 *in_direct = in_buffer;
         ATA_PASS_THROUGH64 *input;
+
+        TRACE( "ata_pt_direct native64 flags=%04x dlen=%lu databuf=%p timeout=%lu insize=%u\n",
+               in_direct->AtaFlags, in_direct->DataTransferLength,
+               (void *)in_direct->DataBuffer, in_direct->TimeOutValue, in_size );
 
         async->size = sizeof(*input) + in_direct->DataTransferLength;
         if (!(input = malloc( async->size )))
