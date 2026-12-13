@@ -2823,6 +2823,43 @@ static NTSTATUS WINAPI disk_read( DEVICE_OBJECT *device, IRP *irp )
             stack->FileObject->CurrentByteOffset.QuadPart += params.ret_size;
         irp->IoStatus.Information = params.ret_size;
     }
+    else if (dev->type == DEVICE_HARDDISK || dev->type == DEVICE_HARDDISK_VOL ||
+             dev->type == DEVICE_UNKNOWN)
+    {
+        /* Raw read/write on a harddisk device object (physical drive or
+         * volume): serve from the whole-disk unix device, adding the
+         * partition start offset for volume devices. */
+        char *unixdev = get_whole_disk_unix_device( dev );
+
+        if (!unixdev) status = STATUS_NOT_SUPPORTED;
+        else
+        {
+            struct disk_read_params params;
+            ULONGLONG base = 0;
+
+            if (dev->type == DEVICE_HARDDISK_VOL && dev->volume)
+            {
+                DWORD disk_number;
+                ULONGLONG start, part_size;
+
+                if (!get_volume_extent( dev, &disk_number, &start, &part_size ))
+                    base = start;
+            }
+            memset( &params, 0, sizeof(params) );
+            params.unix_device = unixdev;
+            params.offset = (ULONGLONG)stack->Parameters.Read.ByteOffset.QuadPart + base;
+            params.buffer = irp->AssociatedIrp.SystemBuffer ? irp->AssociatedIrp.SystemBuffer
+                                                            : irp->UserBuffer;
+            params.size = stack->Parameters.Read.Length;
+            status = MOUNTMGR_CALL( disk_read, &params );
+            TRACE( "read done type %d devnum %u status %lx ret %u base %llu\n",
+                   dev->type, dev->devnum.DeviceNumber, status, params.ret_size,
+                   (unsigned long long)base );
+            if (!status) stack->FileObject->CurrentByteOffset.QuadPart += params.ret_size;
+            irp->IoStatus.Information = params.ret_size;
+            free( unixdev );
+        }
+    }
     else
     {
         status = STATUS_INVALID_DEVICE_REQUEST;
@@ -2842,20 +2879,36 @@ static NTSTATUS WINAPI disk_write( DEVICE_OBJECT *device, IRP *irp )
     TRACE( "write size %lu offset %I64d\n",
            stack->Parameters.Write.Length, stack->Parameters.Write.ByteOffset.QuadPart );
 
-    if (dev->type == DEVICE_HARDDISK)
+    if (dev->type == DEVICE_HARDDISK || dev->type == DEVICE_HARDDISK_VOL ||
+        dev->type == DEVICE_UNKNOWN)
     {
         char *unixdev = get_whole_disk_unix_device( dev );
 
         if (!unixdev) status = STATUS_NOT_SUPPORTED;
         else
         {
-            struct disk_write_params params = { unixdev,
-                (ULONGLONG)stack->Parameters.Write.ByteOffset.QuadPart,
-                irp->AssociatedIrp.SystemBuffer ? irp->AssociatedIrp.SystemBuffer : irp->UserBuffer,
-                stack->Parameters.Write.Length, 0 };
+            struct disk_write_params params;
+            ULONGLONG base = 0;
+
+            if (dev->type == DEVICE_HARDDISK_VOL && dev->volume)
+            {
+                DWORD disk_number;
+                ULONGLONG start, part_size;
+
+                if (!get_volume_extent( dev, &disk_number, &start, &part_size ))
+                    base = start;
+            }
+            params.unix_device = unixdev;
+            params.offset = (ULONGLONG)stack->Parameters.Write.ByteOffset.QuadPart + base;
+            params.buffer = irp->AssociatedIrp.SystemBuffer ? irp->AssociatedIrp.SystemBuffer
+                                                            : irp->UserBuffer;
+            params.size = stack->Parameters.Write.Length;
+            params.ret_size = 0;
 
             status = MOUNTMGR_CALL( disk_write, &params );
-            TRACE( "write done status %lx ret %u\n", status, params.ret_size );
+            TRACE( "write done type %d devnum %u status %lx ret %u base %llu\n",
+                   dev->type, dev->devnum.DeviceNumber, status, params.ret_size,
+                   (unsigned long long)base );
             if (!status) stack->FileObject->CurrentByteOffset.QuadPart += params.ret_size;
             irp->IoStatus.Information = params.ret_size;
             free( unixdev );
