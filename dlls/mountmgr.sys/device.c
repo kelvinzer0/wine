@@ -1972,15 +1972,13 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
         break;
     case IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
     {
-        /* DRIVE_LAYOUT_INFORMATION_EX (one RAW entry, 192 bytes):
-         *   DWORD PartitionStyle       @0   (PARTITION_STYLE_RAW = 2)
-         *   DWORD PartitionCount       @4
-         *   union Mbr/Gpt               @8   (unused for RAW)
-         *   PartitionEntry[0]           @48: PartitionStyle @48,
-         *     StartingOffset @56, PartitionLength @64, PartitionNumber @72 */
-        const unsigned int needed = 192;
+        /* RAW (unpartitioned) disk: DRIVE_LAYOUT_INFORMATION_EX header only
+         * (48 bytes), PartitionStyle = PARTITION_STYLE_RAW (2) and
+         * PartitionCount = 0 with no partition entries. Reporting a phantom
+         * whole-disk entry makes callers (e.g. SMI MPTool) conclude the disk
+         * is partitioned and skip it entirely. */
+        const unsigned int needed = 48;
         unsigned char *buf = irp->AssociatedIrp.SystemBuffer;
-        ULONGLONG disk_size = (ULONGLONG)10000 * 255 * 63 * 512;
         const DWORD PARTITION_STYLE_RAW = 2;
 
         if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < needed)
@@ -1990,11 +1988,7 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
         }
         memset( buf, 0, needed );
         *(DWORD *)(buf + 0) = PARTITION_STYLE_RAW;
-        *(DWORD *)(buf + 4) = 1;                 /* PartitionCount */
-        *(DWORD *)(buf + 48) = PARTITION_STYLE_RAW;
-        *(ULONGLONG *)(buf + 56) = 0;            /* StartingOffset */
-        *(ULONGLONG *)(buf + 64) = disk_size;    /* PartitionLength */
-        *(DWORD *)(buf + 72) = 0;                /* PartitionNumber */
+        *(DWORD *)(buf + 4) = 0;                 /* PartitionCount */
         irp->IoStatus.Information = needed;
         status = STATUS_SUCCESS;
         break;
