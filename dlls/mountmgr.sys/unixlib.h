@@ -153,6 +153,18 @@ struct disk_pass_params
     int wow64;
 };
 
+struct disk_read_params
+{
+    const char *unix_device;
+    ULONGLONG offset;
+    void *buffer;
+    unsigned int size;
+    unsigned int ret_size;
+    ULONGLONG *disk_size;   /* optional: receives whole-device size in bytes */
+    char transport[16];     /* out: sysfs transport ("usb", "sata", ...) or "" */
+    unsigned int removable; /* out: 1/0 from sysfs, (unsigned)-1 if unknown */
+};
+
 struct dismount_params
 {
     char *unix_device;
@@ -225,6 +237,7 @@ enum mountmgr_funcs
     unix_delete_credential,
     unix_enumerate_credentials,
     unix_disk_pass_through,
+    unix_disk_read,
     unix_funcs_count
 };
 

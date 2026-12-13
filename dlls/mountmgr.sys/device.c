@@ -1556,6 +1556,8 @@ NTSTATUS query_unix_drive( void *buff, SIZE_T insize, SIZE_T outsize, IO_STATUS_
     return status;
 }
 
+static char *get_whole_disk_unix_device( struct disk_device *dev );
+
 static NTSTATUS query_property( struct disk_device *device, IRP *irp )
 {
     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation( irp );
@@ -1595,7 +1597,28 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
         }
         else
         {
-            FIXME( "Faking StorageDeviceProperty data\n" );
+            STORAGE_BUS_TYPE bus_type = BusTypeScsi;
+            BOOL removable = FALSE;
+            char *unixdev = get_whole_disk_unix_device( device );
+
+            if (unixdev)
+            {
+                struct disk_read_params params;
+
+                memset( &params, 0, sizeof(params) );
+                params.unix_device = unixdev;
+                params.removable = (unsigned int)-1;
+                if (!MOUNTMGR_CALL( disk_read, &params ))
+                {
+                    if (!strcmp( params.transport, "usb" )) bus_type = BusTypeUsb;
+                    else if (!strcmp( params.transport, "sata" )) bus_type = BusTypeSata;
+                    else if (!strncmp( unixdev, "/dev/nvme", 9 )) bus_type = BusTypeNvme;
+                    else if (!strncmp( unixdev, "/dev/mmcblk", 11 )) bus_type = BusTypeMmc;
+                    if (params.removable != (unsigned int)-1) removable = params.removable;
+                    else if (bus_type == BusTypeUsb) removable = TRUE;
+                }
+                free( unixdev );
+            }
 
             memset( irp->AssociatedIrp.SystemBuffer, 0, irpsp->Parameters.DeviceIoControl.OutputBufferLength );
             descriptor = irp->AssociatedIrp.SystemBuffer;
@@ -1603,12 +1626,12 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
             descriptor->Size = len;
             descriptor->DeviceType = FILE_DEVICE_DISK;
             descriptor->DeviceTypeModifier = 0;
-            descriptor->RemovableMedia = FALSE;
+            descriptor->RemovableMedia = removable;
             descriptor->CommandQueueing = FALSE;
             descriptor->VendorIdOffset = 0;
             descriptor->ProductIdOffset = 0;
             descriptor->ProductRevisionOffset = 0;
-            descriptor->BusType = BusTypeScsi;
+            descriptor->BusType = bus_type;
             descriptor->RawPropertiesLength = 0;
             if (!device->disk_serial) descriptor->SerialNumberOffset = 0;
             else
@@ -1870,6 +1893,153 @@ done:
     return status;
 }
 
+/* Whole-disk unix device for a disk device: its own unix_device, or one
+ * derived from an associated volume's partition device path. Returns a
+ * malloc'd string the caller must free, or NULL. */
+static char *get_whole_disk_unix_device( struct disk_device *dev )
+{
+    struct volume *vol;
+    char *derived;
+
+    if (dev->unix_device) return strdup( dev->unix_device );
+
+    LIST_FOR_EACH_ENTRY( vol, &volumes_list, struct volume, entry )
+    {
+        const char *cand;
+        char *end;
+
+        if (!vol->device || !(cand = vol->device->unix_device)) continue;
+        if (vol->device->devnum.DeviceNumber != dev->devnum.DeviceNumber) continue;
+        if (strncmp( cand, "/dev/sd", 7 ) && strncmp( cand, "/dev/nvme", 9 ) &&
+            strncmp( cand, "/dev/mmcblk", 11 )) continue;
+        derived = strdup( cand );
+        end = derived + strlen( derived );
+        if (strstr( derived, "nvme" ) || strstr( derived, "mmcblk" ))
+        {
+            char *p = end;
+            while (p > derived && isdigit( (unsigned char)p[-1] )) p--;
+            if (p > derived && p[-1] == 'p') *--p = 0;
+        }
+        else
+        {
+            while (end > derived && isdigit( (unsigned char)end[-1] )) *--end = 0;
+        }
+        return derived;
+    }
+    return NULL;
+}
+
+/* Build a DRIVE_LAYOUT_INFORMATION_EX describing the real partition
+ * table of a disk, read through the unixlib. GPT and MBR tables are
+ * reported as found; a disk without a recognisable partition table
+ * (RAW) yields STATUS_NOT_SUPPORTED, matching the historical behaviour
+ * callers expect for bare/ROM devices. */
+static NTSTATUS get_drive_layout_ex( struct disk_device *dev, unsigned char *buf,
+                                     unsigned int outlen, unsigned int *info_len )
+{
+    const DWORD PARTITION_STYLE_MBR = 0, PARTITION_STYLE_GPT = 1;
+    unsigned char sectors[1024];
+    struct disk_read_params params;
+    ULONGLONG disk_size = 0;
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+    char *unixdev;
+
+    *info_len = 0;
+    unixdev = get_whole_disk_unix_device( dev );
+    if (!unixdev) return STATUS_NOT_SUPPORTED;
+
+    memset( sectors, 0, sizeof(sectors) );
+    params.unix_device = unixdev;
+    params.offset = 0;
+    params.buffer = sectors;
+    params.size = sizeof(sectors);
+    params.ret_size = 0;
+    params.disk_size = &disk_size;
+    if (MOUNTMGR_CALL( disk_read, &params )) { free( unixdev ); return STATUS_NOT_SUPPORTED; }
+
+    if (!memcmp( sectors + 512, "EFI PART", 8 ))   /* GPT */
+    {
+        unsigned char *hdr = sectors + 512;
+        ULONGLONG entry_lba = *(ULONGLONG *)(hdr + 72);
+        DWORD num_entries = *(DWORD *)(hdr + 80);
+        DWORD entry_size = *(DWORD *)(hdr + 84);
+        unsigned char *entries;
+        DWORD needed, i;
+
+        if (!entry_size) entry_size = 128;
+        if (entry_size < 128 || entry_size > 4096 || num_entries > 1024) goto done;
+        needed = 48 + num_entries * 144;
+        if (outlen < needed) { status = STATUS_BUFFER_TOO_SMALL; goto done; }
+
+        entries = malloc( (size_t)num_entries * entry_size );
+        if (!entries) { status = STATUS_NO_MEMORY; goto done; }
+        memset( entries, 0, (size_t)num_entries * entry_size );
+        params.buffer = entries;
+        params.size = (unsigned int)((size_t)num_entries * entry_size);
+        params.offset = entry_lba * 512;
+        params.disk_size = NULL;
+        if (MOUNTMGR_CALL( disk_read, &params )) { free( entries ); goto done; }
+
+        memset( buf, 0, needed );
+        *(DWORD *)(buf + 0) = PARTITION_STYLE_GPT;
+        *(DWORD *)(buf + 4) = num_entries;
+        memcpy( buf + 8, hdr + 56, 16 );                                   /* DiskId */
+        *(ULONGLONG *)(buf + 24) = *(ULONGLONG *)(hdr + 40) * 512;          /* StartingUsableOffset */
+        *(ULONGLONG *)(buf + 32) = (*(ULONGLONG *)(hdr + 48) >= *(ULONGLONG *)(hdr + 40))
+            ? (*(ULONGLONG *)(hdr + 48) - *(ULONGLONG *)(hdr + 40) + 1) * 512 : 0;
+        *(DWORD *)(buf + 40) = num_entries;                                 /* MaxPartitionCount */
+        for (i = 0; i < num_entries; i++)
+        {
+            unsigned char *e = entries + (size_t)i * entry_size;
+            unsigned char *dst = buf + 48 + (size_t)i * 144;
+            ULONGLONG first = *(ULONGLONG *)(e + 32), last = *(ULONGLONG *)(e + 40);
+
+            *(DWORD *)dst = PARTITION_STYLE_GPT;
+            *(ULONGLONG *)(dst + 8) = first * 512;
+            *(ULONGLONG *)(dst + 16) = (last >= first) ? (last - first + 1) * 512 : 0;
+            *(DWORD *)(dst + 24) = i + 1;
+            memcpy( dst + 32, e, 16 );                                      /* PartitionType */
+            memcpy( dst + 48, e + 16, 16 );                                 /* PartitionId */
+            *(ULONGLONG *)(dst + 64) = *(ULONGLONG *)(e + 48);              /* Attributes */
+            memcpy( dst + 72, e + 56, 72 );                                 /* Name */
+        }
+        free( entries );
+        *info_len = needed;
+        status = STATUS_SUCCESS;
+    }
+    else if (sectors[510] == 0x55 && sectors[511] == 0xAA)                  /* MBR */
+    {
+        const DWORD needed = 48 + 4 * 144;
+        DWORD i;
+
+        if (outlen < needed) { status = STATUS_BUFFER_TOO_SMALL; goto done; }
+        memset( buf, 0, needed );
+        *(DWORD *)(buf + 0) = PARTITION_STYLE_MBR;
+        *(DWORD *)(buf + 4) = 4;
+        *(DWORD *)(buf + 8) = *(DWORD *)(sectors + 440);                    /* Mbr.Signature */
+        for (i = 0; i < 4; i++)
+        {
+            unsigned char *e = sectors + 446 + i * 16;
+            unsigned char *dst = buf + 48 + (size_t)i * 144;
+
+            *(DWORD *)dst = PARTITION_STYLE_MBR;
+            *(ULONGLONG *)(dst + 8) = (ULONGLONG)*(DWORD *)(e + 8) * 512;
+            *(ULONGLONG *)(dst + 16) = (ULONGLONG)*(DWORD *)(e + 12) * 512;
+            *(DWORD *)(dst + 24) = i + 1;
+            dst[32] = e[1];                                                 /* PartitionType */
+            dst[33] = e[0];                                                 /* BootIndicator */
+            dst[34] = (e[1] != 0);                                          /* RecognizedPartition */
+            *(DWORD *)(dst + 36) = *(DWORD *)(e + 8);                       /* HiddenSectors */
+        }
+        *info_len = needed;
+        status = STATUS_SUCCESS;
+    }
+
+done:
+    free( unixdev );
+    return status;
+}
+
 static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
 {
     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation( irp );
@@ -1914,6 +2084,18 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
         info.Geometry.BytesPerSector = 512;
         info.DiskSize.QuadPart = info.Geometry.Cylinders.QuadPart * info.Geometry.TracksPerCylinder *
                                  info.Geometry.SectorsPerTrack * info.Geometry.BytesPerSector;
+        {
+            char *unixdev = get_whole_disk_unix_device( dev );
+            if (unixdev)
+            {
+                struct disk_read_params params = { unixdev, 0, NULL, 0, 0, NULL };
+                ULONGLONG real_size = 0;
+                params.disk_size = &real_size;
+                if (!MOUNTMGR_CALL( disk_read, &params ) && real_size)
+                    info.DiskSize.QuadPart = real_size;
+                free( unixdev );
+            }
+        }
         info.Data[0]  = 0;
         memcpy( irp->AssociatedIrp.SystemBuffer, &info, len );
         irp->IoStatus.Information = len;
@@ -1972,25 +2154,12 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
         break;
     case IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
     {
-        /* RAW (unpartitioned) disk: DRIVE_LAYOUT_INFORMATION_EX header only
-         * (48 bytes), PartitionStyle = PARTITION_STYLE_RAW (2) and
-         * PartitionCount = 0 with no partition entries. Reporting a phantom
-         * whole-disk entry makes callers (e.g. SMI MPTool) conclude the disk
-         * is partitioned and skip it entirely. */
-        const unsigned int needed = 48;
-        unsigned char *buf = irp->AssociatedIrp.SystemBuffer;
-        const DWORD PARTITION_STYLE_RAW = 2;
+        unsigned int info_len = 0;
 
-        if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < needed)
-        {
-            status = STATUS_BUFFER_TOO_SMALL;
-            break;
-        }
-        memset( buf, 0, needed );
-        *(DWORD *)(buf + 0) = PARTITION_STYLE_RAW;
-        *(DWORD *)(buf + 4) = 0;                 /* PartitionCount */
-        irp->IoStatus.Information = needed;
-        status = STATUS_SUCCESS;
+        status = get_drive_layout_ex( dev, irp->AssociatedIrp.SystemBuffer,
+                                      irp->Parameters.DeviceIoControl.OutputBufferLength,
+                                      &info_len );
+        irp->IoStatus.Information = (status == STATUS_SUCCESS) ? info_len : 0;
         break;
     }
     case FSCTL_DISMOUNT_VOLUME:

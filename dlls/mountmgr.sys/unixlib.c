@@ -31,6 +31,9 @@
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <string.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#endif
 #ifdef HAVE_SCSI_SG_H
 #include <scsi/sg.h>
 #endif
@@ -881,6 +884,87 @@ done:
     return status;
 }
 
+/* Read raw sectors from a whole-disk unix device (for partition-table
+ * parsing) and optionally report the whole-device size. */
+static NTSTATUS disk_read( void *args )
+{
+    struct disk_read_params *params = args;
+    unsigned char *buf = params->buffer;
+    unsigned int done = 0;
+    int fd;
+
+    params->ret_size = 0;
+    params->transport[0] = 0;
+    params->removable = (unsigned int)-1;
+    if (!params->unix_device) return STATUS_INVALID_PARAMETER;
+    if (params->size && !buf) return STATUS_INVALID_PARAMETER;
+
+    /* sysfs transport/removable for block devices (helps callers report
+     * the real bus type, e.g. USB sticks, instead of a generic SCSI). */
+    {
+        const char *base = strrchr( params->unix_device, '/' );
+        char path[128];
+        int n;
+
+        base = base ? base + 1 : params->unix_device;
+        n = snprintf( path, sizeof(path), "/sys/block/%s/device/transport", base );
+        if (n > 0 && n < (int)sizeof(path))
+        {
+            int tfd = open( path, O_RDONLY );
+            if (tfd >= 0)
+            {
+                ssize_t r = read( tfd, params->transport, sizeof(params->transport) - 1 );
+                if (r > 0)
+                {
+                    params->transport[r] = 0;
+                    params->transport[strcspn( params->transport, "\n" )] = 0;
+                }
+                close( tfd );
+            }
+        }
+        n = snprintf( path, sizeof(path), "/sys/block/%s/removable", base );
+        if (n > 0 && n < (int)sizeof(path))
+        {
+            int tfd = open( path, O_RDONLY );
+            if (tfd >= 0)
+            {
+                char c = 0;
+                if (read( tfd, &c, 1 ) == 1 && (c == '0' || c == '1'))
+                    params->removable = (c == '1');
+                close( tfd );
+            }
+        }
+    }
+
+    fd = open( params->unix_device, O_RDONLY );
+    if (fd < 0) return errno_to_status( errno );
+
+    if (params->disk_size)
+    {
+        ULONGLONG size = 0;
+#ifdef __linux__
+        if (ioctl( fd, BLKGETSIZE64, &size ) < 0) size = 0;
+#endif
+        *params->disk_size = size;
+    }
+
+    while (done < params->size)
+    {
+        ssize_t n = pread( fd, buf + done, params->size - done, params->offset + done );
+        if (n < 0)
+        {
+            if (errno == EINTR) continue;
+            close( fd );
+            return errno_to_status( errno );
+        }
+        if (!n) break;
+        done += n;
+    }
+    close( fd );
+    params->ret_size = done;
+    return STATUS_SUCCESS;
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     run_loop,
@@ -909,6 +993,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     delete_credential,
     enumerate_credentials,
     disk_pass_through,
+    disk_read,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
