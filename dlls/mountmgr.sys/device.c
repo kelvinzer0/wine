@@ -2737,6 +2737,39 @@ static NTSTATUS WINAPI disk_read( DEVICE_OBJECT *device, IRP *irp )
     return status;
 }
 
+static NTSTATUS WINAPI disk_write( DEVICE_OBJECT *device, IRP *irp )
+{
+    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
+    struct disk_device *dev = device->DeviceExtension;
+    NTSTATUS status;
+
+    TRACE( "write size %lu offset %I64d\n",
+           stack->Parameters.Write.Length, stack->Parameters.Write.ByteOffset.QuadPart );
+
+    if (dev->type == DEVICE_HARDDISK)
+    {
+        char *unixdev = get_whole_disk_unix_device( dev );
+
+        if (!unixdev) status = STATUS_NOT_SUPPORTED;
+        else
+        {
+            struct disk_write_params params = { unixdev,
+                (ULONGLONG)stack->Parameters.Write.ByteOffset.QuadPart,
+                irp->AssociatedIrp.SystemBuffer, stack->Parameters.Write.Length, 0 };
+
+            status = MOUNTMGR_CALL( disk_write, &params );
+            if (!status) stack->FileObject->CurrentByteOffset.QuadPart += params.ret_size;
+            irp->IoStatus.Information = params.ret_size;
+            free( unixdev );
+        }
+    }
+    else status = STATUS_INVALID_DEVICE_REQUEST;
+
+    irp->IoStatus.Status = status;
+    IoCompleteRequest( irp, IO_NO_INCREMENT );
+    return status;
+}
+
 /* driver entry point for the harddisk driver */
 NTSTATUS WINAPI disk_driver_entry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
 {
@@ -2746,6 +2779,7 @@ NTSTATUS WINAPI disk_driver_entry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
     driver->MajorFunction[IRP_MJ_CREATE] = disk_create;
     driver->MajorFunction[IRP_MJ_CLOSE] = disk_close;
     driver->MajorFunction[IRP_MJ_READ] = disk_read;
+    driver->MajorFunction[IRP_MJ_WRITE] = disk_write;
     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = disk_ioctl;
     driver->MajorFunction[IRP_MJ_FILE_SYSTEM_CONTROL] = disk_ioctl;
     driver->MajorFunction[IRP_MJ_QUERY_VOLUME_INFORMATION] = disk_query_volume;
