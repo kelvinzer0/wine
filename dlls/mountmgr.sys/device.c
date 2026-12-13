@@ -2378,32 +2378,59 @@ static NTSTATUS get_volume_extent( struct disk_device *dev, DWORD *disk_number_o
     }
     if (!whole) return STATUS_NOT_SUPPORTED;
 
-    for (n = 0; n < 16; n++)
+    /* Find the physical drive number for this whole disk. Wine may
+     * have several \Device\HarddiskN objects for the same physical
+     * disk (e.g. Harddisk1 -> /dev/sdc and Harddisk2 -> /dev/sdc1,
+     * typed UNKNOWN or HARDDISK depending on creation path). The
+     * number callers such as Rufus/setupapi use is the one whose
+     * device represents the whole disk itself, so prefer an exact
+     * unix_device match over a stripped-partition match. */
     {
-        UNICODE_STRING name;
-        WCHAR namebuf[32];
-        FILE_OBJECT *file_obj;
-        DEVICE_OBJECT *obj;
-        struct disk_device *d;
-        char *w2;
+        UINT pass;
 
-        swprintf( namebuf, ARRAY_SIZE(namebuf), L"\\Device\\Harddisk%u", n );
-        name.Buffer = namebuf;
-        name.Length = lstrlenW( namebuf ) * sizeof(WCHAR);
-        name.MaximumLength = sizeof(namebuf);
-        if (IoGetDeviceObjectPointer( &name, FILE_READ_DATA, &file_obj, &obj )) continue;
-        d = obj->DeviceExtension;
-        /* The \Device\HarddiskN object may be typed UNKNOWN rather
-         * than HARDDISK (creation path dependent), so do not gate
-         * on type here: its name number is what matters. */
-        w2 = d ? get_whole_disk_unix_device( d ) : NULL;
+        for (pass = 0; pass < 2; pass++)
         {
-            BOOL matched = w2 && !strcmp( w2, whole );
+            BOOL found = FALSE;
 
-            if (matched) disk_number = n;
-            free( w2 );
-            ObDereferenceObject( file_obj );
-            if (matched) break;
+            for (n = 0; n < 16 && !found; n++)
+            {
+                UNICODE_STRING name;
+                WCHAR namebuf[32];
+                FILE_OBJECT *file_obj;
+                DEVICE_OBJECT *obj;
+                struct disk_device *d;
+                char *w2;
+
+                swprintf( namebuf, ARRAY_SIZE(namebuf), L"\\Device\\Harddisk%u", n );
+                name.Buffer = namebuf;
+                name.Length = lstrlenW( namebuf ) * sizeof(WCHAR);
+                name.MaximumLength = sizeof(namebuf);
+                if (IoGetDeviceObjectPointer( &name, FILE_READ_DATA, &file_obj, &obj )) continue;
+                d = obj->DeviceExtension;
+                w2 = d ? get_whole_disk_unix_device( d ) : NULL;
+                TRACE( "extent scan Harddisk%u type %d unix %s whole %s (want %s pass %u)\n",
+                       n, d ? d->type : -1, (d && d->unix_device) ? d->unix_device : "(null)",
+                       w2 ? w2 : "(null)", whole, pass );
+                if (w2 && !strcmp( w2, whole ) &&
+                    (!pass || !(d->unix_device && !strcmp( d->unix_device, whole ))))
+                {
+                    /* pass 0: only exact whole-disk devices;
+                     * pass 1: any device stripping to this disk. */
+                    if (!pass && d->unix_device && !strcmp( d->unix_device, whole ))
+                    {
+                        disk_number = n;
+                        found = TRUE;
+                    }
+                    else if (pass)
+                    {
+                        disk_number = n;
+                        found = TRUE;
+                    }
+                }
+                free( w2 );
+                ObDereferenceObject( file_obj );
+            }
+            if (found) break;
         }
     }
 
