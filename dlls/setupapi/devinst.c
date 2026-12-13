@@ -2246,6 +2246,15 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
     else if (IsEqualGUID( class, &guid_disk_interface )) usb_only = FALSE;
     else return;
 
+    /* Wine may expose several PhysicalDriveN devices for one
+     * physical disk (whole-disk device plus per-partition
+     * devices), all reporting the identical USB descriptor.
+     * Synthesize only the first (lowest) one per serial, which
+     * is also the PhysicalDrive index mountmgr extents report. */
+    {
+        char seen_serials[16][64];
+        unsigned int seen_count = 0;
+
     for (i = 0; i < 16; i++)
     {
         WCHAR pdpath[32], instanceid[256], vendorW[64], productW[64], serialW[64];
@@ -2302,6 +2311,27 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
             product = (const char *)desc + desc->ProductIdOffset;
         if (desc->SerialNumberOffset && desc->SerialNumberOffset < returned)
             serial = (const char *)desc + desc->SerialNumberOffset;
+
+        if (serial && serial[0])
+        {
+            unsigned int s;
+            BOOL duplicate = FALSE;
+
+            for (s = 0; s < seen_count; s++)
+                if (!strcmp( seen_serials[s], serial )) duplicate = TRUE;
+            if (duplicate)
+            {
+                TRACE( "skipping duplicate PhysicalDrive%u (serial %s)\n", i, serial );
+                CloseHandle( handle );
+                continue;
+            }
+            if (seen_count < ARRAY_SIZE(seen_serials))
+            {
+                strncpy( seen_serials[seen_count], serial, sizeof(seen_serials[0]) - 1 );
+                seen_serials[seen_count][sizeof(seen_serials[0]) - 1] = 0;
+                seen_count++;
+            }
+        }
 
         vendor_disp[0] = product_disp[0] = 0;
         if (vendor) MultiByteToWideChar( CP_ACP, 0, vendor, -1, vendor_disp, ARRAY_SIZE(vendor_disp) );
@@ -2397,6 +2427,7 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
                                           L"disk", loc, L"SCSI", NULL, 0, pdpath, devnum );
         }
     }
+    } /* seen_serials block */
 }
 
 HDEVINFO WINAPI SetupDiGetClassDevsExW(const GUID *class, PCWSTR enumstr, HWND parent, DWORD flags,
