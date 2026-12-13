@@ -88,6 +88,7 @@ struct disk_device
     char                 *unix_device; /* unix device path */
     char                 *disk_serial; /* disk serial number */
     struct volume        *volume;      /* associated volume */
+    unsigned int          lock_count;  /* FSCTL_LOCK_VOLUME nesting count */
 };
 
 struct volume
@@ -674,6 +675,7 @@ static NTSTATUS create_disk_device( enum device_type type, struct disk_device **
         device->name           = name;
         device->type           = type;
         device->unix_device    = NULL;
+        device->lock_count     = 0;
         device->symlink.Buffer = NULL;
         device->volume         = volume;
 
@@ -1968,6 +1970,29 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
     case IOCTL_STORAGE_QUERY_PROPERTY:
         status = query_property( dev, irp );
         break;
+    case IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
+    {
+        /* DRIVE_LAYOUT_INFORMATION_EX: PartitionCount (4) followed by one
+         * 108-byte entry (Style=RAW, whole-disk extent) = 112 bytes total. */
+        const unsigned int needed = 112;
+        unsigned char *buf = irp->AssociatedIrp.SystemBuffer;
+        ULONGLONG disk_size = (ULONGLONG)10000 * 255 * 63 * 512;
+
+        if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < needed)
+        {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        memset( buf, 0, needed );
+        *(DWORD *)(buf + 0) = 1;                 /* PartitionCount */
+        /* entry @4: Style RAW @4, StartingOffset @12, PartitionLength @20, PartitionNumber @28 */
+        *(ULONGLONG *)(buf + 12) = 0;
+        *(ULONGLONG *)(buf + 20) = disk_size;
+        *(DWORD *)(buf + 28) = 0;
+        irp->IoStatus.Information = needed;
+        status = STATUS_SUCCESS;
+        break;
+    }
     case FSCTL_DISMOUNT_VOLUME:
     {
         struct dismount_params params = {0};
@@ -2006,9 +2031,23 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
         break;
     }
     case FSCTL_IS_VOLUME_MOUNTED:
+    {
+        if (irpsp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(BOOL))
+        {
+            *(BOOL *)irp->AssociatedIrp.SystemBuffer = (dev->volume != NULL);
+            irp->IoStatus.Information = sizeof(BOOL);
+        }
+        else
+            irp->IoStatus.Information = 0;
+        status = STATUS_SUCCESS;
+        break;
+    }
     case FSCTL_LOCK_VOLUME:
+        dev->lock_count++;
+        status = STATUS_SUCCESS;
+        break;
     case FSCTL_UNLOCK_VOLUME:
-        FIXME("unsupported ioctl %#lx, returning success\n", irpsp->Parameters.DeviceIoControl.IoControlCode);
+        if (dev->lock_count) dev->lock_count--;
         status = STATUS_SUCCESS;
         break;
     case IOCTL_SCSI_PASS_THROUGH:
