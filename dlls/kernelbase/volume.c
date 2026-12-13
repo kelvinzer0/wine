@@ -122,6 +122,8 @@ static BOOL volume_name_equals( const WCHAR *a, const WCHAR *b )
     return !lstrcmpiW( va, vb );
 }
 
+static BOOL guid_volume_exists( LPCWSTR root );
+
 /* query the type of a drive from the mount manager */
 static DWORD get_mountmgr_drive_type( LPCWSTR root )
 {
@@ -616,6 +618,12 @@ UINT WINAPI DECLSPEC_HOTPATCH GetDriveTypeW( LPCWSTR root )
         if (ret == DRIVE_CDROM || ret == DRIVE_REMOVABLE ||
             (ret == DRIVE_FIXED && root && wcsstr( root, L"Volume{" )))
             return ret;
+        /* A GUID volume known to the mount manager is a local
+         * fixed drive even if it has no drive letter and its root
+         * cannot be opened (e.g. hidden/unformatted volumes: on
+         * Windows the volume device still answers device info). */
+        if (root && wcsstr( root, L"Volume{" ) && guid_volume_exists( root ))
+            return DRIVE_FIXED;
 
         return DRIVE_NO_ROOT_DIR;
     }
@@ -630,7 +638,7 @@ UINT WINAPI DECLSPEC_HOTPATCH GetDriveTypeW( LPCWSTR root )
          * letter is a fixed drive even if the volume query itself
          * is unsupported (e.g. raw, unformatted volumes). */
         if (root && wcsstr( root, L"Volume{" ) &&
-            get_mountmgr_drive_type( root ) == DRIVE_FIXED)
+            (get_mountmgr_drive_type( root ) == DRIVE_FIXED || guid_volume_exists( root )))
             ret = DRIVE_FIXED;
     }
     else
@@ -997,6 +1005,47 @@ static MOUNTMGR_MOUNT_POINTS *query_mount_points( HANDLE mgr, MOUNTMGR_MOUNT_POI
         if (GetLastError() != ERROR_MORE_DATA) return NULL;
     }
     return output;
+}
+
+/* Check whether a GUID volume root is known to the mount manager
+ * (i.e. it was enumerated by FindFirstVolume). Used as a fallback
+ * by GetDriveTypeW for volumes with no drive letter. */
+static BOOL guid_volume_exists( LPCWSTR root )
+{
+    HANDLE mgr;
+    MOUNTMGR_MOUNT_POINT input;
+    MOUNTMGR_MOUNT_POINTS *points;
+    DWORD i;
+    BOOL found = FALSE;
+    const WCHAR *guid_part = wcsstr( root, L"Volume{" );
+
+    if (!guid_part) return FALSE;
+    mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, 0, 0 );
+    if (mgr == INVALID_HANDLE_VALUE) return FALSE;
+    memset( &input, 0, sizeof(input) );
+    points = query_mount_points( mgr, &input, sizeof(input) );
+    CloseHandle( mgr );
+    if (!points) return FALSE;
+
+    for (i = 0; i < points->NumberOfMountPoints && !found; i++)
+    {
+        const WCHAR *link, *link_guid;
+        WCHAR name[72];
+        USHORT len;
+
+        if (!points->MountPoints[i].SymbolicLinkNameOffset) continue;
+        link = (const WCHAR *)((const char *)points + points->MountPoints[i].SymbolicLinkNameOffset);
+        len = points->MountPoints[i].SymbolicLinkNameLength / sizeof(WCHAR);
+        if (len >= ARRAY_SIZE(name)) continue;
+        memcpy( name, link, len * sizeof(WCHAR) );
+        name[len] = 0;
+        link_guid = wcsstr( name, L"Volume{" );
+        if (link_guid && volume_name_equals( link_guid, guid_part )) found = TRUE;
+    }
+    HeapFree( GetProcessHeap(), 0, points );
+    TRACE( "guid volume %s exists in mountmgr: %d\n", debugstr_w(root), found );
+    return found;
 }
 
 /***********************************************************************

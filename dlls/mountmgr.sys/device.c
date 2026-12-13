@@ -1460,6 +1460,46 @@ static struct volume *find_volume_by_unixdev( ULONGLONG unix_dev )
 }
 
 /* implementation of IOCTL_MOUNTMGR_QUERY_UNIX_DRIVE */
+/* Refresh a volume's unix_mount from the host mount table, so
+ * mounts made after the last udisks event (desktop automount,
+ * fmifs, manual mounts in another namespace) are reflected.
+ * Caller must hold device_section. Also keeps the dosdevices
+ * filesystem symlink for the volume's letter in sync. */
+static void refresh_volume_mount( struct volume *volume )
+{
+    struct get_mount_point_params params;
+    struct dos_drive *drive;
+
+    if (!volume || !volume->device || !volume->device->unix_device) return;
+    memset( &params, 0, sizeof(params) );
+    params.unix_device = volume->device->unix_device;
+    if (MOUNTMGR_CALL( get_mount_point, &params )) return;
+    if (!params.mount_point[0]) return;
+    if (volume->unix_mount && !strcmp( volume->unix_mount, params.mount_point )) return;
+
+    TRACE( "volume mount %s -> %s\n",
+           volume->unix_mount ? volume->unix_mount : "(null)", params.mount_point );
+    free( volume->unix_mount );
+    volume->unix_mount = strdup( params.mount_point );
+
+    LIST_FOR_EACH_ENTRY( drive, &drives_list, struct dos_drive, entry )
+    {
+        if (drive->volume == volume)
+        {
+            char dosdev[4];
+            struct set_dosdev_symlink_params symparams;
+
+            dosdev[0] = 'a' + drive->drive;
+            dosdev[1] = ':';
+            dosdev[2] = 0;
+            symparams.dev = dosdev;
+            symparams.dest = params.mount_point;
+            MOUNTMGR_CALL( set_dosdev_symlink, &symparams );
+            break;
+        }
+    }
+}
+
 NTSTATUS query_unix_drive( void *buff, SIZE_T insize, SIZE_T outsize, IO_STATUS_BLOCK *iosb )
 {
     const struct mountmgr_unix_drive *input = buff;
@@ -1483,6 +1523,7 @@ NTSTATUS query_unix_drive( void *buff, SIZE_T insize, SIZE_T outsize, IO_STATUS_
         volume = find_volume_by_unixdev( input->unix_dev );
     if (volume)
     {
+        refresh_volume_mount( volume );
         device_type = volume->device->type;
         fs_type = get_mountmgr_fs_type( volume->fs_type );
         serial = volume->serial;
@@ -1754,6 +1795,7 @@ static NTSTATUS WINAPI disk_query_volume( DEVICE_OBJECT *device, IRP *irp )
         status = STATUS_BAD_DEVICE_TYPE;
         goto done;
     }
+    refresh_volume_mount( volume );
 
     switch(info_class)
     {

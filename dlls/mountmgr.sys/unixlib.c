@@ -1075,6 +1075,65 @@ static NTSTATUS disk_write( void *args )
     return STATUS_SUCCESS;
 }
 
+/* Find the current mount point of a block device by scanning
+ * /proc/mounts. This reflects mounts made after our last udisks
+ * event (e.g. by fmifs or the desktop automounter in another
+ * mount namespace), keeping volume->unix_mount truthful. */
+static void unescape_mount_field( char *s )
+{
+    char *r = s, *w = s;
+
+    while (*r)
+    {
+        if (r[0] == '\\' && r[1] >= '0' && r[1] <= '7' && r[2] >= '0' && r[2] <= '7' &&
+            r[3] >= '0' && r[3] <= '7')
+        {
+            *w++ = (char)((r[1] - '0') << 6 | (r[2] - '0') << 3 | (r[3] - '0'));
+            r += 4;
+        }
+        else *w++ = *r++;
+    }
+    *w = 0;
+}
+
+static NTSTATUS get_mount_point( void *args )
+{
+    struct get_mount_point_params *params = args;
+    struct stat dev_st;
+    FILE *f;
+    char line[1024];
+    dev_t want_rdev = 0;
+    int have_rdev = 0;
+
+    params->mount_point[0] = 0;
+    if (!params->unix_device) return STATUS_INVALID_PARAMETER;
+    if (!stat( params->unix_device, &dev_st ))
+    {
+        want_rdev = dev_st.st_rdev;
+        have_rdev = S_ISBLK( dev_st.st_mode );
+    }
+    f = fopen( "/proc/mounts", "r" );
+    if (!f) return STATUS_NOT_FOUND;
+    while (fgets( line, sizeof(line), f ))
+    {
+        char src[256], mnt[512];
+        struct stat st;
+
+        if (sscanf( line, "%255s %511s", src, mnt ) != 2) continue;
+        if (!strcmp( src, params->unix_device ) ||
+            (have_rdev && !stat( src, &st ) && S_ISBLK( st.st_mode ) && st.st_rdev == want_rdev))
+        {
+            unescape_mount_field( mnt );
+            snprintf( params->mount_point, sizeof(params->mount_point), "%s", mnt );
+            fclose( f );
+            TRACE( "mount point for %s: %s\n", params->unix_device, mnt );
+            return STATUS_SUCCESS;
+        }
+    }
+    fclose( f );
+    return STATUS_NOT_FOUND;
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     run_loop,
@@ -1105,6 +1164,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     disk_pass_through,
     disk_read,
     disk_write,
+    get_mount_point,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );

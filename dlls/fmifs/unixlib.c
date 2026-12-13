@@ -352,6 +352,122 @@ static void sanitize_fat_label( const char *in, char *out, size_t outsize )
     out[o] = 0;
 }
 
+/* Find the current mount point of a block device in /proc/mounts
+ * (matching by source path or device rdev). */
+static int find_mount_for_device( const char *device, char *out, size_t outsize )
+{
+    struct stat dev_st, st;
+    FILE *f;
+    char line[1024];
+    dev_t want_rdev = 0;
+    int have_rdev = 0;
+
+    if (!stat( device, &dev_st ) && S_ISBLK( dev_st.st_mode ))
+    {
+        want_rdev = dev_st.st_rdev;
+        have_rdev = 1;
+    }
+    f = fopen( "/proc/mounts", "r" );
+    if (!f) return 0;
+    while (fgets( line, sizeof(line), f ))
+    {
+        char src[256], mnt[512];
+
+        if (sscanf( line, "%255s %511s", src, mnt ) != 2) continue;
+        if (!strcmp( src, device ) ||
+            (have_rdev && !stat( src, &st ) && S_ISBLK( st.st_mode ) && st.st_rdev == want_rdev))
+        {
+            snprintf( out, outsize, "%s", mnt );
+            fclose( f );
+            return 1;
+        }
+    }
+    fclose( f );
+    return 0;
+}
+
+/* Point any dosdevices letter symlink that referenced the block
+ * device at the live mount point directory instead, so letter
+ * paths resolve into the mounted filesystem. */
+static void update_dosdevices_symlinks( const char *device, const char *mountpoint )
+{
+    const char *prefix = getenv( "WINEPREFIX" );
+    char dirpath[PATH_MAX];
+    DIR *dir;
+    struct dirent *de;
+
+    if (!prefix) return;
+    snprintf( dirpath, sizeof(dirpath), "%s/dosdevices", prefix );
+    dir = opendir( dirpath );
+    if (!dir) return;
+    while ((de = readdir( dir )))
+    {
+        char path[PATH_MAX], target[PATH_MAX];
+        ssize_t len;
+
+        if (strlen( de->d_name ) != 2 || de->d_name[1] != ':') continue;
+        snprintf( path, sizeof(path), "%s/%s", dirpath, de->d_name );
+        len = readlink( path, target, sizeof(target) - 1 );
+        if (len < 0) continue;
+        target[len] = 0;
+        if (!strcmp( target, device ))
+        {
+            TRACE( "fmifs: dosdevices %s -> %s (was %s)\n", de->d_name, mountpoint, device );
+            unlink( path );
+            symlink( mountpoint, path );
+        }
+    }
+    closedir( dir );
+}
+
+/* Make sure the freshly formatted filesystem is mounted so that
+ * subsequent file writes through Wine land in the real filesystem
+ * (host kernel driver) instead of raw block offsets. Waits briefly
+ * for the desktop automounter first; if nothing mounted it, mounts
+ * it ourselves at $WINEPREFIX/.fmifs-mnt/<label>. */
+static void ensure_mounted( const char *device, const char *fstype, const char *label )
+{
+    const char *prefix;
+    char mountpoint[PATH_MAX], base[PATH_MAX], mp[PATH_MAX], safe[64];
+    size_t i, o;
+    int tries;
+
+    for (tries = 0; tries < 30; tries++)
+    {
+        if (find_mount_for_device( device, mountpoint, sizeof(mountpoint) ))
+        {
+            TRACE( "fmifs: %s already mounted at %s\n", device, mountpoint );
+            update_dosdevices_symlinks( device, mountpoint );
+            return;
+        }
+        usleep( 100000 );
+    }
+    prefix = getenv( "WINEPREFIX" );
+    if (!prefix) return;
+    o = 0;
+    for (i = 0; label && label[i] && o < sizeof(safe) - 1; i++)
+    {
+        unsigned char c = (unsigned char)label[i];
+        safe[o++] = isalnum( c ) || c == '-' || c == '_' || c == '.' ? (char)c : '_';
+    }
+    safe[o] = 0;
+    if (!safe[0]) snprintf( safe, sizeof(safe), "VOLUME" );
+    snprintf( base, sizeof(base), "%s/.fmifs-mnt", prefix );
+    mkdir( base, 0755 );
+    snprintf( mp, sizeof(mp), "%s/%s", base, safe );
+    mkdir( mp, 0755 );
+    if (mount( device, mp, fstype, 0, NULL ) == 0)
+    {
+        TRACE( "fmifs: mounted %s (%s) at %s\n", device, fstype, mp );
+        update_dosdevices_symlinks( device, mp );
+    }
+    else
+    {
+        ERR( "fmifs: cannot mount %s as %s at %s: %s\n",
+             device, fstype, mp, strerror( errno ) );
+    }
+}
+
 static NTSTATUS format_volume( void *args )
 {
     struct format_volume_params *params = args;
@@ -424,7 +540,7 @@ static NTSTATUS format_volume( void *args )
         if (params->label[0]) { argv[i++] = "-L"; argv[i++] = params->label; }
         argv[i++] = device;
         argv[i] = NULL;
-        if (run_program( candidates, argv )) return STATUS_SUCCESS;
+        if (run_program( candidates, argv )) { ensure_mounted( device, "ntfs3", params->label ); return STATUS_SUCCESS; }
         ERR( "fmifs: mkntfs failed on %s\n", device );
         return STATUS_UNSUCCESSFUL;
     }
@@ -444,7 +560,7 @@ static NTSTATUS format_volume( void *args )
         argv[i++] = "--partition-table=none";
         argv[i++] = device;
         argv[i] = NULL;
-        if (run_program( candidates, argv )) return STATUS_SUCCESS;
+        if (run_program( candidates, argv )) { ensure_mounted( device, "exfat", params->label ); return STATUS_SUCCESS; }
         ERR( "fmifs: mkfs.exfat failed on %s\n", device );
         return STATUS_UNSUCCESSFUL;
     }
@@ -475,7 +591,7 @@ static NTSTATUS format_volume( void *args )
         if (fat_label[0]) { argv[i++] = "-n"; argv[i++] = fat_label; }
         argv[i++] = device;
         argv[i] = NULL;
-        if (run_program( candidates, argv )) return STATUS_SUCCESS;
+        if (run_program( candidates, argv )) { ensure_mounted( device, "vfat", params->label ); return STATUS_SUCCESS; }
         ERR( "fmifs: mkfs.fat failed on %s\n", device );
         return STATUS_UNSUCCESSFUL;
     }

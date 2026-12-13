@@ -178,6 +178,12 @@ struct disk_write_params
     unsigned int ret_size;
 };
 
+struct get_mount_point_params
+{
+    const char *unix_device;
+    char mount_point[256];
+};
+
 struct dismount_params
 {
     char *unix_device;
@@ -252,6 +258,7 @@ enum mountmgr_funcs
     unix_disk_pass_through,
     unix_disk_read,
     unix_disk_write,
+    unix_get_mount_point,
     unix_funcs_count
 };
 
