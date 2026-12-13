@@ -2219,6 +2219,16 @@ static NTSTATUS set_drive_layout( struct disk_device *dev, unsigned char *buf,
             free( head );
             free( tail );
         }
+        else if (style == 2)   /* RAW: clear any existing partition table */
+        {
+            unsigned char *zeros = calloc( 1, 34 * 512 );
+
+            if (!zeros) { free( unixdev ); return STATUS_NO_MEMORY; }
+            status = write_unix_sectors( unixdev, 0, zeros, 34 * 512 );
+            if (status == STATUS_SUCCESS && total_sectors > 67)
+                status = write_unix_sectors( unixdev, (total_sectors - 33) * 512, zeros, 33 * 512 );
+            free( zeros );
+        }
         else status = STATUS_INVALID_DEVICE_REQUEST;
     }
     else if (code == IOCTL_DISK_SET_DRIVE_LAYOUT_EX)
@@ -2335,7 +2345,9 @@ static NTSTATUS set_drive_layout( struct disk_device *dev, unsigned char *buf,
         free( sector );
     }
 
-    TRACE( "set_drive_layout code %lx status %lx\n", code, status );
+    TRACE( "set_drive_layout code %lx style %lu total_sectors %llu status %lx\n",
+           code, inlen >= 4 ? *(DWORD *)buf : 0,
+           (unsigned long long)total_sectors, status );
     free( unixdev );
     return status;
 }
