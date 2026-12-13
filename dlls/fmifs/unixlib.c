@@ -315,7 +315,7 @@ static unsigned int get_sector_size( int fd )
 
 /* Run the first executable found in candidates[] with argv; returns
  * 1 if it exited with status 0. */
-static int run_program( const char *candidates[], char *const argv[] )
+static int run_program( const char *candidates[], const char *argv[] )
 {
     pid_t pid = fork();
     int status;
@@ -325,8 +325,8 @@ static int run_program( const char *candidates[], char *const argv[] )
         int i;
         for (i = 0; candidates[i]; i++)
         {
-            execv( candidates[i], argv );
-            if (!strchr( candidates[i], '/' )) execvp( candidates[i], argv );
+            execv( candidates[i], (char *const *)argv );
+            if (!strchr( candidates[i], '/' )) execvp( candidates[i], (char *const *)argv );
         }
         _exit( 127 );
     }
@@ -413,7 +413,7 @@ static NTSTATUS format_volume( void *args )
     {
         static const char *candidates[] = { "/usr/bin/mkntfs", "/sbin/mkntfs",
                                             "/usr/sbin/mkntfs", "mkntfs", NULL };
-        char *argv[16];
+        const char *argv[16];
         int i = 0;
 
         argv[i++] = "mkntfs";
@@ -432,7 +432,7 @@ static NTSTATUS format_volume( void *args )
     {
         static const char *candidates[] = { "/usr/sbin/mkfs.exfat", "/sbin/mkfs.exfat",
                                             "/usr/bin/mkfs.exfat", "mkfs.exfat", NULL };
-        char *argv[16];
+        const char *argv[16];
         int i = 0;
 
         argv[i++] = "mkfs.exfat";
@@ -452,7 +452,7 @@ static NTSTATUS format_volume( void *args )
     {
         static const char *candidates[] = { "/usr/sbin/mkfs.fat", "/sbin/mkfs.fat",
                                             "/usr/bin/mkfs.fat", "mkfs.fat", NULL };
-        char *argv[16];
+        const char *argv[16];
         char fat_bits_str[8];
         int i = 0;
 

@@ -21,6 +21,7 @@
 #include "winternl.h"
 #include "winnls.h"
 #include "winioctl.h"
+#include "ntddstor.h"
 #include "unixlib.h"
 #include "wine/debug.h"
 
@@ -274,7 +275,7 @@ static void fill_extents( const WCHAR *root, struct format_volume_params *params
     }
     if (handle == INVALID_HANDLE_VALUE)
     {
-        TRACE( "fmifs: cannot open %s for extents (err %u)\n",
+        TRACE( "fmifs: cannot open %s for extents (err %lu)\n",
                debugstr_w( root ), GetLastError() );
         return;
     }

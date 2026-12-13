@@ -22,6 +22,7 @@
 
 #include "windef.h"
 #include "winbase.h"
+#include "ntstatus.h"
 #include "winternl.h"
 #include "wine/unixlib.h"
 
