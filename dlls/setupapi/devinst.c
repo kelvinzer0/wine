@@ -2327,8 +2327,11 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
             }
             if (seen_count < ARRAY_SIZE(seen_serials))
             {
-                strncpy( seen_serials[seen_count], serial, sizeof(seen_serials[0]) - 1 );
-                seen_serials[seen_count][sizeof(seen_serials[0]) - 1] = 0;
+                size_t slen = strlen( serial );
+
+                if (slen >= sizeof(seen_serials[0])) slen = sizeof(seen_serials[0]) - 1;
+                memcpy( seen_serials[seen_count], serial, slen );
+                seen_serials[seen_count][slen] = 0;
                 seen_count++;
             }
         }
