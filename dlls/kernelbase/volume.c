@@ -128,9 +128,11 @@ static DWORD get_mountmgr_drive_type( LPCWSTR root )
     HANDLE mgr;
     struct mountmgr_unix_drive data;
     DWORD br;
+    BOOL is_guid_volume, found;
 
     memset( &data, 0, sizeof(data) );
-    if (root && wcsstr( root, L"Volume{" ))
+    is_guid_volume = root && wcsstr( root, L"Volume{" );
+    if (is_guid_volume)
     {
         /* GUID volume root (e.g. \\?\Volume{guid}\): the mountmgr
          * unix-drive query is by drive letter, so find the letter
@@ -171,11 +173,18 @@ static DWORD get_mountmgr_drive_type( LPCWSTR root )
                        FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
     if (mgr == INVALID_HANDLE_VALUE) return DRIVE_UNKNOWN;
 
-    if (!DeviceIoControl( mgr, IOCTL_MOUNTMGR_QUERY_UNIX_DRIVE, &data, sizeof(data), &data,
-                          sizeof(data), &br, NULL ) && GetLastError() != ERROR_MORE_DATA)
-        data.type = DRIVE_UNKNOWN;
+    found = DeviceIoControl( mgr, IOCTL_MOUNTMGR_QUERY_UNIX_DRIVE, &data, sizeof(data), &data,
+                             sizeof(data), &br, NULL ) || GetLastError() == ERROR_MORE_DATA;
+    if (!found) data.type = DRIVE_UNKNOWN;
 
     CloseHandle( mgr );
+    /* Some disk devices are typed DEVICE_UNKNOWN in mountmgr (and
+     * thus reported as DRIVE_UNKNOWN above) even though they are
+     * real disk volumes mounted under a letter. For GUID volume
+     * roots, a successful query means the volume exists as a
+     * local drive, so report it as fixed. */
+    if (is_guid_volume && found && data.type == DRIVE_UNKNOWN)
+        return DRIVE_FIXED;
     return data.type;
 }
 

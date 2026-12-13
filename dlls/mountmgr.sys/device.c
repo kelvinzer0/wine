@@ -2450,29 +2450,20 @@ static NTSTATUS get_volume_extent( struct disk_device *dev, DWORD *disk_number_o
     if (layout && !get_drive_layout_ex( dev, layout, 48 + 128 * 144, &layout_len ) && layout_len >= 48)
     {
         DWORD count = *(DWORD *)(layout + 4), i;
+        unsigned int idx = 0;
+        unsigned char *idx_entry = NULL;
 
-        for (i = 0; i < count && i < 128; i++)
+        /* Partition index encoded in the unix device name (e.g.
+         * /dev/sdc2 -> partition 2, nvme0n1p2 -> partition 2). This
+         * is a per-disk index and stays correct even when the
+         * device node is stale after a layout rewrite (size query
+         * fails). Note devnum.PartitionNumber is a global
+         * HarddiskVolume index, not a per-disk partition index. */
+        if (part_path)
         {
-            unsigned char *e = layout + 48 + (size_t)i * 144;
-
-            if (part_size && *(ULONGLONG *)(e + 16) == part_size)
-            {
-                starting_offset = *(ULONGLONG *)(e + 8);
-                break;
-            }
-        }
-        if (!starting_offset && part_path)
-        {
-            /* Fall back to the partition index encoded in the unix
-             * device name (e.g. /dev/sdc2 -> partition 2, nvme0n1p2
-             * -> partition 2). This stays correct even when the node
-             * is stale after a layout rewrite (size query fails).
-             * Note devnum.PartitionNumber is a global HarddiskVolume
-             * index, not a per-disk partition index. */
             const char *base = strrchr( part_path, '/' );
             const char *p = base ? base + 1 : part_path;
             const char *end = p + strlen( p );
-            unsigned int idx = 0;
 
             while (end > p && isdigit( (unsigned char)end[-1] )) end--;
             if (end > p && end < p + strlen( p ))
@@ -2484,12 +2475,35 @@ static NTSTATUS get_volume_extent( struct disk_device *dev, DWORD *disk_number_o
                      (!strncmp( p, "sd", 2 ) || !strncmp( p, "vd", 2 ) || !strncmp( p, "xvd", 3 ))))
                     idx = atoi( end );
             }
-            if (idx >= 1 && idx <= count && idx <= 128)
-            {
-                unsigned char *e = layout + 48 + (size_t)(idx - 1) * 144;
+        }
+        if (idx >= 1 && idx <= count && idx <= 128)
+            idx_entry = layout + 48 + (size_t)(idx - 1) * 144;
 
-                starting_offset = *(ULONGLONG *)(e + 8);
-                if (!part_size) part_size = *(ULONGLONG *)(e + 16);
+        /* Prefer the name-index entry when it is consistent with
+         * the measured partition size (size-only matching can pick
+         * a different same-sized partition); otherwise scan by
+         * size; otherwise fall back to the name-index entry. */
+        if (idx_entry && (!part_size || *(ULONGLONG *)(idx_entry + 16) == part_size))
+        {
+            starting_offset = *(ULONGLONG *)(idx_entry + 8);
+            if (!part_size) part_size = *(ULONGLONG *)(idx_entry + 16);
+        }
+        else
+        {
+            for (i = 0; i < count && i < 128; i++)
+            {
+                unsigned char *e = layout + 48 + (size_t)i * 144;
+
+                if (part_size && *(ULONGLONG *)(e + 16) == part_size)
+                {
+                    starting_offset = *(ULONGLONG *)(e + 8);
+                    break;
+                }
+            }
+            if (!starting_offset && idx_entry)
+            {
+                starting_offset = *(ULONGLONG *)(idx_entry + 8);
+                if (!part_size) part_size = *(ULONGLONG *)(idx_entry + 16);
             }
         }
     }
