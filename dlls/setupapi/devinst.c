@@ -2209,6 +2209,18 @@ static void SETUPDI_AddSynthesizedDevice( struct DeviceInfoSet *set, const GUID 
     if (iface)
     {
         WCHAR target[32];
+        HKEY control_key;
+        DWORD linked = 1;
+
+        /* cfgmgr32's interface-list scan only returns interfaces whose
+         * refstr Control key has Linked=1 (set by real drivers when
+         * they create the DOS symlink). Mirror that here. */
+        if (!RegCreateKeyW( iface->refstr_key, L"Control", &control_key ))
+        {
+            RegSetValueExW( control_key, L"Linked", 0, REG_DWORD,
+                            (const BYTE *)&linked, sizeof(linked) );
+            RegCloseKey( control_key );
+        }
 
         /* The registry-built interface path (\\?\USB#...#{guid},
          * returned by CM_Get_Device_Interface_List) needs a DOS
