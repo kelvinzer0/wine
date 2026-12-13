@@ -1910,6 +1910,33 @@ static NTSTATUS WINAPI disk_query_volume( DEVICE_OBJECT *device, IRP *irp )
         break;
     }
 
+    case FileFsDeviceInformation:
+    {
+        FILE_FS_DEVICE_INFORMATION *info = irp->AssociatedIrp.SystemBuffer;
+        struct disk_read_params rp;
+        char *unixdev;
+
+        if (length < sizeof(FILE_FS_DEVICE_INFORMATION))
+        {
+            status = STATUS_INFO_LENGTH_MISMATCH;
+            break;
+        }
+        memset( &rp, 0, sizeof(rp) );
+        rp.removable = (unsigned int)-1;
+        unixdev = get_whole_disk_unix_device( dev );
+        if (unixdev)
+        {
+            rp.unix_device = unixdev;
+            MOUNTMGR_CALL( disk_read, &rp );
+            free( unixdev );
+        }
+        info->DeviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
+        info->Characteristics = (rp.removable == 1) ? FILE_REMOVABLE_MEDIA : 0;
+        io->Information = sizeof(*info);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
     default:
         FIXME("Unsupported volume query %x\n", irpsp->Parameters.QueryVolume.FsInformationClass);
         status = STATUS_NOT_SUPPORTED;
@@ -2363,7 +2390,6 @@ static NTSTATUS get_volume_extent( struct disk_device *dev, DWORD *disk_number_o
     DWORD disk_number = dev->devnum.DeviceNumber;
     unsigned char *layout = NULL;
     unsigned int layout_len = 0;
-    UINT n;
 
     *disk_number_out = disk_number;
     *starting_offset_out = 0;
@@ -2378,60 +2404,46 @@ static NTSTATUS get_volume_extent( struct disk_device *dev, DWORD *disk_number_o
     }
     if (!whole) return STATUS_NOT_SUPPORTED;
 
-    /* Find the physical drive number for this whole disk. Wine may
-     * have several \Device\HarddiskN objects for the same physical
-     * disk (e.g. Harddisk1 -> /dev/sdc and Harddisk2 -> /dev/sdc1,
-     * typed UNKNOWN or HARDDISK depending on creation path). The
-     * number callers such as Rufus/setupapi use is the one whose
-     * device represents the whole disk itself, so prefer an exact
-     * unix_device match over a stripped-partition match. */
+    /* Find the physical drive number for this whole disk by
+     * scanning our own volumes list. (IoGetDeviceObjectPointer is
+     * a stub in Wine's ntoskrnl: it always succeeds and returns a
+     * dummy device, so it cannot be used to enumerate HarddiskN
+     * objects.) Wine may have several disk devices for one
+     * physical disk (e.g. Harddisk1 -> /dev/sdc and Harddisk2 ->
+     * /dev/sdc1); the number Rufus/setupapi use is the
+     * PhysicalDrive index of the device representing the whole
+     * disk itself, so prefer devices whose unix_device equals the
+     * whole-disk path exactly, then the lowest number among the
+     * rest. Caller (disk_ioctl) holds device_section. */
     {
-        UINT pass;
+        struct volume *vol;
+        DWORD exact_min = (DWORD)-1, any_min = (DWORD)-1;
 
-        for (pass = 0; pass < 2; pass++)
+        LIST_FOR_EACH_ENTRY( vol, &volumes_list, struct volume, entry )
         {
-            BOOL found = FALSE;
+            struct disk_device *d = vol->device;
+            char *w2;
 
-            for (n = 0; n < 16 && !found; n++)
+            if (!d) continue;
+            w2 = get_whole_disk_unix_device( d );
+            if (!w2) continue;
+            TRACE( "extent scan type %d devnum %u unix %s whole %s (want %s)\n",
+                   d->type, d->devnum.DeviceNumber,
+                   d->unix_device ? d->unix_device : "(null)", w2, whole );
+            if (!strcmp( w2, whole ))
             {
-                UNICODE_STRING name;
-                WCHAR namebuf[32];
-                FILE_OBJECT *file_obj;
-                DEVICE_OBJECT *obj;
-                struct disk_device *d;
-                char *w2;
-
-                swprintf( namebuf, ARRAY_SIZE(namebuf), L"\\Device\\Harddisk%u", n );
-                name.Buffer = namebuf;
-                name.Length = lstrlenW( namebuf ) * sizeof(WCHAR);
-                name.MaximumLength = sizeof(namebuf);
-                if (IoGetDeviceObjectPointer( &name, FILE_READ_DATA, &file_obj, &obj )) continue;
-                d = obj->DeviceExtension;
-                w2 = d ? get_whole_disk_unix_device( d ) : NULL;
-                TRACE( "extent scan Harddisk%u type %d unix %s whole %s (want %s pass %u)\n",
-                       n, d ? d->type : -1, (d && d->unix_device) ? d->unix_device : "(null)",
-                       w2 ? w2 : "(null)", whole, pass );
-                if (w2 && !strcmp( w2, whole ) &&
-                    (!pass || !(d->unix_device && !strcmp( d->unix_device, whole ))))
+                if (d->unix_device && !strcmp( d->unix_device, whole ))
                 {
-                    /* pass 0: only exact whole-disk devices;
-                     * pass 1: any device stripping to this disk. */
-                    if (!pass && d->unix_device && !strcmp( d->unix_device, whole ))
-                    {
-                        disk_number = n;
-                        found = TRUE;
-                    }
-                    else if (pass)
-                    {
-                        disk_number = n;
-                        found = TRUE;
-                    }
+                    if (d->devnum.DeviceNumber < exact_min)
+                        exact_min = d->devnum.DeviceNumber;
                 }
-                free( w2 );
-                ObDereferenceObject( file_obj );
+                else if (d->devnum.DeviceNumber < any_min)
+                    any_min = d->devnum.DeviceNumber;
             }
-            if (found) break;
+            free( w2 );
         }
+        if (exact_min != (DWORD)-1) disk_number = exact_min;
+        else if (any_min != (DWORD)-1) disk_number = any_min;
     }
 
     layout = malloc( 48 + 128 * 144 );

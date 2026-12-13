@@ -107,6 +107,21 @@ static BOOL open_device_root( LPCWSTR root, HANDLE *handle )
     return set_ntstatus( status );
 }
 
+static BOOL volume_name_equals( const WCHAR *a, const WCHAR *b )
+{
+    WCHAR va[72], vb[72];
+    size_t la = wcslen( a ), lb = wcslen( b );
+
+    if (la >= ARRAY_SIZE(va) || lb >= ARRAY_SIZE(vb)) return FALSE;
+    if (la && a[la-1] == '\\') la--;
+    if (lb && b[lb-1] == '\\') lb--;
+    memcpy( va, a, la * sizeof(WCHAR) );
+    va[la] = 0;
+    memcpy( vb, b, lb * sizeof(WCHAR) );
+    vb[lb] = 0;
+    return !lstrcmpiW( va, vb );
+}
+
 /* query the type of a drive from the mount manager */
 static DWORD get_mountmgr_drive_type( LPCWSTR root )
 {
@@ -115,7 +130,34 @@ static DWORD get_mountmgr_drive_type( LPCWSTR root )
     DWORD br;
 
     memset( &data, 0, sizeof(data) );
-    if (root) data.letter = root[0];
+    if (root && wcsstr( root, L"Volume{" ))
+    {
+        /* GUID volume root (e.g. \\?\Volume{guid}\): the mountmgr
+         * unix-drive query is by drive letter, so find the letter
+         * this volume is mounted under first. Without this the
+         * query used '\\' as the letter and always failed, making
+         * GetDriveType report NO_ROOT_DIR/UNKNOWN for GUID volumes
+         * (notably raw block-device volumes whose root cannot be
+         * opened as a directory). */
+        WCHAR c;
+        char letter = 0;
+
+        for (c = 'A'; c <= 'Z'; c++)
+        {
+            WCHAR mount[4], vol[72];
+
+            mount[0] = c; mount[1] = ':'; mount[2] = '\\'; mount[3] = 0;
+            if (GetVolumeNameForVolumeMountPointW( mount, vol, ARRAY_SIZE(vol) ) &&
+                volume_name_equals( vol, root ))
+            {
+                letter = (char)c;
+                break;
+            }
+        }
+        if (!letter) return DRIVE_UNKNOWN;
+        data.letter = letter;
+    }
+    else if (root) data.letter = root[0];
     else
     {
         WCHAR curdir[MAX_PATH];
@@ -561,7 +603,8 @@ UINT WINAPI DECLSPEC_HOTPATCH GetDriveTypeW( LPCWSTR root )
     {
         /* CD ROM devices do not necessarily have a volume, but a drive type */
         ret = get_mountmgr_drive_type( root );
-        if (ret == DRIVE_CDROM || ret == DRIVE_REMOVABLE)
+        if (ret == DRIVE_CDROM || ret == DRIVE_REMOVABLE ||
+            (ret == DRIVE_FIXED && root && wcsstr( root, L"Volume{" )))
             return ret;
 
         return DRIVE_NO_ROOT_DIR;
