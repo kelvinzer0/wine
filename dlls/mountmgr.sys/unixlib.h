@@ -169,6 +169,15 @@ struct disk_read_params
     unsigned short usb_pid; /* out: USB product id from sysfs, or 0 */
 };
 
+struct disk_write_params
+{
+    const char *unix_device;
+    ULONGLONG offset;
+    const void *buffer;
+    unsigned int size;
+    unsigned int ret_size;
+};
+
 struct dismount_params
 {
     char *unix_device;
@@ -242,6 +251,7 @@ enum mountmgr_funcs
     unix_enumerate_credentials,
     unix_disk_pass_through,
     unix_disk_read,
+    unix_disk_write,
     unix_funcs_count
 };
 

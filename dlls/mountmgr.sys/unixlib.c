@@ -1036,6 +1036,44 @@ static NTSTATUS disk_read( void *args )
     return STATUS_SUCCESS;
 }
 
+/* Write raw sectors to a whole-disk unix device (partition-table
+ * writes from DELETE/CREATE/SET_DRIVE_LAYOUT ioctls). */
+static NTSTATUS disk_write( void *args )
+{
+    struct disk_write_params *params = args;
+    const unsigned char *buf = params->buffer;
+    unsigned int done = 0;
+    int fd;
+
+    params->ret_size = 0;
+    if (!params->unix_device || (params->size && !buf)) return STATUS_INVALID_PARAMETER;
+    TRACE( "disk_write %s offset %llu size %u\n", params->unix_device,
+           (unsigned long long)params->offset, params->size );
+    fd = open( params->unix_device, O_RDWR );
+    if (fd < 0) return errno_to_status( errno );
+    while (done < params->size)
+    {
+        ssize_t n = pwrite( fd, buf + done, params->size - done, params->offset + done );
+        if (n < 0)
+        {
+            if (errno == EINTR) continue;
+            close( fd );
+            return errno_to_status( errno );
+        }
+        if (!n) { close( fd ); return STATUS_UNSUCCESSFUL; }
+        done += n;
+    }
+    if (params->size && fsync( fd ) < 0)
+    {
+        NTSTATUS status = errno_to_status( errno );
+        close( fd );
+        return status;
+    }
+    close( fd );
+    params->ret_size = done;
+    return STATUS_SUCCESS;
+}
+
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
     run_loop,
@@ -1065,6 +1103,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     enumerate_credentials,
     disk_pass_through,
     disk_read,
+    disk_write,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );

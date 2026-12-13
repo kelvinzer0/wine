@@ -2093,6 +2093,253 @@ done:
     return status;
 }
 
+static ULONG crc32_gpt( const unsigned char *data, size_t len )
+{
+    ULONG crc = 0xFFFFFFFF;
+
+    for (size_t i = 0; i < len; i++)
+    {
+        crc ^= data[i];
+        for (int j = 0; j < 8; j++) crc = (crc >> 1) ^ (0xEDB88320 & -(LONG)(crc & 1));
+    }
+    return ~crc;
+}
+
+static NTSTATUS write_unix_sectors( const char *unixdev, ULONGLONG offset,
+                                    const void *buffer, unsigned int size )
+{
+    struct disk_write_params params = { unixdev, offset, buffer, size, 0 };
+
+    return MOUNTMGR_CALL( disk_write, &params );
+}
+
+static void build_protective_mbr( unsigned char *sector, ULONGLONG total_sectors )
+{
+    memset( sector, 0, 512 );
+    sector[447] = 0xEE;
+    sector[449] = 0x02;
+    sector[451] = 0xFF;
+    sector[452] = 0xFF;
+    sector[453] = 0xFF;
+    *(DWORD *)(sector + 454) = 1;
+    *(DWORD *)(sector + 458) = (DWORD)min( total_sectors - 1, (ULONGLONG)0xFFFFFFFF );
+    sector[510] = 0x55;
+    sector[511] = 0xAA;
+}
+
+static void build_gpt_header( unsigned char *hdr, ULONGLONG cur_lba, ULONGLONG alt_lba,
+                              ULONGLONG first_usable, ULONGLONG last_usable,
+                              const unsigned char *disk_guid, ULONGLONG entries_lba,
+                              DWORD num_entries, DWORD entry_size, ULONG entries_crc )
+{
+    memset( hdr, 0, 512 );
+    memcpy( hdr, "EFI PART", 8 );
+    *(DWORD *)(hdr + 8) = 0x00010000;
+    *(DWORD *)(hdr + 12) = 92;
+    *(ULONGLONG *)(hdr + 24) = cur_lba;
+    *(ULONGLONG *)(hdr + 32) = alt_lba;
+    *(ULONGLONG *)(hdr + 40) = first_usable;
+    *(ULONGLONG *)(hdr + 48) = last_usable;
+    memcpy( hdr + 56, disk_guid, 16 );
+    *(ULONGLONG *)(hdr + 72) = entries_lba;
+    *(DWORD *)(hdr + 80) = num_entries;
+    *(DWORD *)(hdr + 84) = entry_size;
+    *(DWORD *)(hdr + 88) = entries_crc;
+    *(DWORD *)(hdr + 16) = crc32_gpt( hdr, 92 );
+}
+
+/* IOCTL_DISK_DELETE_DRIVE_LAYOUT / CREATE_DISK / SET_DRIVE_LAYOUT[_EX]:
+ * write a new partition table (MBR or GPT) to the whole disk. */
+static NTSTATUS set_drive_layout( struct disk_device *dev, unsigned char *buf,
+                                  unsigned int inlen, ULONG code )
+{
+    char *unixdev = get_whole_disk_unix_device( dev );
+    struct disk_read_params rp;
+    ULONGLONG disk_size = 0, total_sectors = 0;
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+
+    if (!unixdev) return STATUS_NOT_SUPPORTED;
+    memset( &rp, 0, sizeof(rp) );
+    rp.unix_device = unixdev;
+    rp.disk_size = &disk_size;
+    MOUNTMGR_CALL( disk_read, &rp );
+    if (disk_size) total_sectors = disk_size / 512;
+
+    if (code == IOCTL_DISK_DELETE_DRIVE_LAYOUT)
+    {
+        unsigned char *zeros = malloc( 34 * 512 );
+
+        if (!zeros) { free( unixdev ); return STATUS_NO_MEMORY; }
+        memset( zeros, 0, 34 * 512 );
+        status = write_unix_sectors( unixdev, 0, zeros, 34 * 512 );
+        if (status == STATUS_SUCCESS && total_sectors > 67)
+            status = write_unix_sectors( unixdev, (total_sectors - 33) * 512, zeros, 33 * 512 );
+        free( zeros );
+    }
+    else if (code == IOCTL_DISK_CREATE_DISK)
+    {
+        DWORD style;
+
+        if (inlen < 4) { free( unixdev ); return STATUS_INVALID_PARAMETER; }
+        style = *(DWORD *)buf;
+        if (style == 0)   /* MBR */
+        {
+            unsigned char *sector = calloc( 1, 512 );
+
+            if (!sector) { free( unixdev ); return STATUS_NO_MEMORY; }
+            if (inlen >= 8) memcpy( sector + 440, buf + 4, 4 );
+            sector[510] = 0x55;
+            sector[511] = 0xAA;
+            status = write_unix_sectors( unixdev, 0, sector, 512 );
+            free( sector );
+        }
+        else if (style == 1 && total_sectors >= 67)   /* GPT */
+        {
+            DWORD num_entries = (inlen >= 24 && *(DWORD *)(buf + 20))
+                                ? min( *(DWORD *)(buf + 20), 1024 ) : 128;
+            DWORD entry_sectors = (num_entries * 128 + 511) / 512;
+            unsigned char *head = calloc( 1, (2 + entry_sectors) * 512 );
+            unsigned char *tail = calloc( 1, (entry_sectors + 1) * 512 );
+            unsigned char disk_guid[16] = { 0 };
+            ULONG entries_crc;
+
+            if (!head || !tail) { free( head ); free( tail ); free( unixdev ); return STATUS_NO_MEMORY; }
+            if (inlen >= 20) memcpy( disk_guid, buf + 4, 16 );
+            entries_crc = crc32_gpt( head + 2 * 512, num_entries * 128 );
+            build_protective_mbr( head, total_sectors );
+            build_gpt_header( head + 512, 1, total_sectors - 1, 34, total_sectors - 34,
+                              disk_guid, 2, num_entries, 128, entries_crc );
+            build_gpt_header( tail + entry_sectors * 512, total_sectors - 1, 1, 34,
+                              total_sectors - 34, disk_guid, total_sectors - 1 - entry_sectors,
+                              num_entries, 128, entries_crc );
+            status = write_unix_sectors( unixdev, 0, head, (2 + entry_sectors) * 512 );
+            if (status == STATUS_SUCCESS)
+                status = write_unix_sectors( unixdev, (total_sectors - 1 - entry_sectors) * 512,
+                                             tail, (entry_sectors + 1) * 512 );
+            free( head );
+            free( tail );
+        }
+        else status = STATUS_INVALID_DEVICE_REQUEST;
+    }
+    else if (code == IOCTL_DISK_SET_DRIVE_LAYOUT_EX)
+    {
+        DWORD style, count;
+
+        if (inlen < 48) { free( unixdev ); return STATUS_INVALID_PARAMETER; }
+        style = *(DWORD *)(buf + 0);
+        count = *(DWORD *)(buf + 4);
+        if (style == 0)   /* MBR */
+        {
+            unsigned char *sector = calloc( 1, 512 );
+            DWORD i, avail = min( count, (inlen - 48) / 144 );
+
+            if (!sector) { free( unixdev ); return STATUS_NO_MEMORY; }
+            memcpy( sector + 440, buf + 8, 4 );
+            for (i = 0; i < min( avail, 4 ); i++)
+            {
+                unsigned char *e = buf + 48 + (size_t)i * 144;
+                unsigned char *m = sector + 446 + i * 16;
+
+                m[0] = e[33];
+                m[1] = e[32];
+                *(DWORD *)(m + 8) = (DWORD)(*(ULONGLONG *)(e + 8) / 512);
+                *(DWORD *)(m + 12) = (DWORD)(*(ULONGLONG *)(e + 16) / 512);
+            }
+            sector[510] = 0x55;
+            sector[511] = 0xAA;
+            status = write_unix_sectors( unixdev, 0, sector, 512 );
+            free( sector );
+        }
+        else if (style == 1 && total_sectors >= 67)   /* GPT */
+        {
+            DWORD num_entries = *(DWORD *)(buf + 40) ? min( *(DWORD *)(buf + 40), 1024 ) : 128;
+            DWORD entry_sectors = (num_entries * 128 + 511) / 512;
+            ULONGLONG first_usable = *(ULONGLONG *)(buf + 24) / 512;
+            ULONGLONG last_usable = (first_usable * 512 + *(ULONGLONG *)(buf + 32)) / 512 - 1;
+            unsigned char *entries = calloc( 1, (size_t)num_entries * 128 );
+            unsigned char *head, *tail;
+            DWORD i, avail = min( count, (inlen - 48) / 144 );
+            ULONG entries_crc;
+
+            if (!entries) { free( unixdev ); return STATUS_NO_MEMORY; }
+            if (!first_usable) first_usable = 34;
+            if (first_usable < 34) first_usable = 34;
+            if (!*(ULONGLONG *)(buf + 32) || last_usable < first_usable || last_usable >= total_sectors - 33)
+                last_usable = total_sectors - 34;
+            for (i = 0; i < min( avail, num_entries ); i++)
+            {
+                unsigned char *e = buf + 48 + (size_t)i * 144;
+                unsigned char *d = entries + (size_t)i * 128;
+                ULONGLONG first = *(ULONGLONG *)(e + 8) / 512;
+                ULONGLONG len_bytes = *(ULONGLONG *)(e + 16);
+
+                memcpy( d, e + 32, 16 );
+                memcpy( d + 16, e + 48, 16 );
+                *(ULONGLONG *)(d + 32) = first;
+                *(ULONGLONG *)(d + 40) = len_bytes ? ((*(ULONGLONG *)(e + 8) + len_bytes) / 512 - 1) : first;
+                *(ULONGLONG *)(d + 48) = *(ULONGLONG *)(e + 64);
+                memcpy( d + 56, e + 72, 72 );
+            }
+            entries_crc = crc32_gpt( entries, (size_t)num_entries * 128 );
+            head = calloc( 1, (2 + entry_sectors) * 512 );
+            tail = calloc( 1, (entry_sectors + 1) * 512 );
+            if (!head || !tail)
+            {
+                free( entries );
+                free( head );
+                free( tail );
+                free( unixdev );
+                return STATUS_NO_MEMORY;
+            }
+            build_protective_mbr( head, total_sectors );
+            build_gpt_header( head + 512, 1, total_sectors - 1, first_usable, last_usable,
+                              buf + 8, 2, num_entries, 128, entries_crc );
+            memcpy( head + 2 * 512, entries, (size_t)num_entries * 128 );
+            memcpy( tail, entries, (size_t)num_entries * 128 );
+            build_gpt_header( tail + entry_sectors * 512, total_sectors - 1, 1,
+                              first_usable, last_usable, buf + 8,
+                              total_sectors - 1 - entry_sectors, num_entries, 128, entries_crc );
+            status = write_unix_sectors( unixdev, 0, head, (2 + entry_sectors) * 512 );
+            if (status == STATUS_SUCCESS)
+                status = write_unix_sectors( unixdev, (total_sectors - 1 - entry_sectors) * 512,
+                                             tail, (entry_sectors + 1) * 512 );
+            free( entries );
+            free( head );
+            free( tail );
+        }
+        else status = STATUS_INVALID_DEVICE_REQUEST;
+    }
+    else if (code == IOCTL_DISK_SET_DRIVE_LAYOUT)   /* old non-EX, MBR only */
+    {
+        DWORD count, i, avail;
+        unsigned char *sector;
+
+        if (inlen < 4) { free( unixdev ); return STATUS_INVALID_PARAMETER; }
+        count = *(DWORD *)buf;
+        avail = min( count, (inlen - 8) / sizeof(PARTITION_INFORMATION) );
+        sector = calloc( 1, 512 );
+        if (!sector) { free( unixdev ); return STATUS_NO_MEMORY; }
+        for (i = 0; i < min( avail, 4 ); i++)
+        {
+            PARTITION_INFORMATION *p = (PARTITION_INFORMATION *)(buf + 8 + (size_t)i * sizeof(*p));
+            unsigned char *m = sector + 446 + i * 16;
+
+            m[0] = p->BootIndicator;
+            m[1] = p->PartitionType;
+            *(DWORD *)(m + 8) = (DWORD)(p->StartingOffset.QuadPart / 512);
+            *(DWORD *)(m + 12) = (DWORD)(p->PartitionLength.QuadPart / 512);
+        }
+        sector[510] = 0x55;
+        sector[511] = 0xAA;
+        status = write_unix_sectors( unixdev, 0, sector, 512 );
+        free( sector );
+    }
+
+    TRACE( "set_drive_layout code %lx status %lx\n", code, status );
+    free( unixdev );
+    return status;
+}
+
 static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
 {
     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation( irp );
@@ -2213,6 +2460,59 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
                                       irpsp->Parameters.DeviceIoControl.OutputBufferLength,
                                       &info_len );
         irp->IoStatus.Information = (status == STATUS_SUCCESS) ? info_len : 0;
+        break;
+    }
+    case IOCTL_DISK_DELETE_DRIVE_LAYOUT:
+    case IOCTL_DISK_CREATE_DISK:
+    case IOCTL_DISK_SET_DRIVE_LAYOUT_EX:
+    case IOCTL_DISK_SET_DRIVE_LAYOUT:
+        status = set_drive_layout( dev, irp->AssociatedIrp.SystemBuffer,
+                                   irpsp->Parameters.DeviceIoControl.InputBufferLength,
+                                   irpsp->Parameters.DeviceIoControl.IoControlCode );
+        break;
+    case IOCTL_DISK_GET_LENGTH_INFO:
+    {
+        if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(ULONGLONG))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else
+        {
+            char *unixdev = get_whole_disk_unix_device( dev );
+            ULONGLONG disk_size = 0;
+
+            if (!unixdev) status = STATUS_NOT_SUPPORTED;
+            else
+            {
+                struct disk_read_params params = { unixdev, 0, NULL, 0, 0, &disk_size };
+
+                status = MOUNTMGR_CALL( disk_read, &params );
+                if (!status && disk_size)
+                {
+                    *(ULONGLONG *)irp->AssociatedIrp.SystemBuffer = disk_size;
+                    irp->IoStatus.Information = sizeof(ULONGLONG);
+                }
+                else if (!status) status = STATUS_NOT_SUPPORTED;
+                free( unixdev );
+            }
+        }
+        break;
+    }
+    case IOCTL_DISK_UPDATE_PROPERTIES:
+        irp->IoStatus.Information = 0;
+        status = STATUS_SUCCESS;
+        break;
+    case IOCTL_DISK_IS_WRITABLE:
+    {
+        char *unixdev = get_whole_disk_unix_device( dev );
+
+        if (!unixdev) status = STATUS_NOT_SUPPORTED;
+        else
+        {
+            struct disk_write_params params = { unixdev, 0, NULL, 0, 0 };
+
+            status = MOUNTMGR_CALL( disk_write, &params ) ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_SUCCESS;
+            free( unixdev );
+        }
+        irp->IoStatus.Information = 0;
         break;
     }
     case FSCTL_DISMOUNT_VOLUME:
