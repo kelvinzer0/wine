@@ -2205,7 +2205,7 @@ static void SETUPDI_AddSynthesizedDevice( struct DeviceInfoSet *set, const GUID 
                         (lstrlenW( service ) + 1) * sizeof(WCHAR) );
     }
 
-    iface = SETUPDI_CreateDeviceInterface( device, iface_class, NULL );
+    iface = iface_class ? SETUPDI_CreateDeviceInterface( device, iface_class, NULL ) : NULL;
     if (iface)
     {
         WCHAR target[32];
@@ -2324,11 +2324,15 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
 
         if (usb_only)
         {
-            /* Mirror the Windows PnP shape Rufus expects: a composite
-             * USB parent (found via the USB interface class) with a
-             * storage child (&MI_00, found via CM_Get_Child and
-             * reached through the disk interface class). */
-            WCHAR parent_instance[256], child_instance[256], hw[128], loc[32];
+            /* Mirror the real Windows PnP topology for a composite USB
+             * mass-storage device: USB parent (usbccgp service) ->
+             * &MI_00 storage function (USBSTOR service) -> USBSTOR disk
+             * child (DiskDrive class, disk interface). Rufus walks
+             * this tree with CM_Get_Child and keys its USB detection
+             * off the disk child's enumerator name ("USBSTOR"). */
+            WCHAR parent_instance[256], child_instance[256], disk_instance[512];
+            WCHAR hw[128], loc[32], compat[512];
+            DWORD compat_len = 0;
 
             swprintf( loc, ARRAY_SIZE(loc), L"Port_#%04u.Hub_#%04u", i + 1, 1 );
             swprintf( parent_instance, ARRAY_SIZE(parent_instance),
@@ -2340,10 +2344,36 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
             swprintf( child_instance, ARRAY_SIZE(child_instance),
                       L"USB\\%s&MI_00\\%s", vidpid_str, serialW );
             swprintf( hw, ARRAY_SIZE(hw), L"USB\\%s&MI_00", vidpid_str );
+            SETUPDI_AddSynthesizedDevice( set, &guid_usb_class, NULL, child_instance,
+                                          desc_str, friendly, vendor_disp, hw,
+                                          L"USBSTOR", loc, L"USB", NULL, 0, pdpath, devnum );
+            swprintf( disk_instance, ARRAY_SIZE(disk_instance),
+                      L"USBSTOR\\DISK&VEN_%s&PROD_%s&REV_1.00\\%s&0",
+                      vendorW[0] ? vendorW : L"Generic",
+                      productW[0] ? productW : fallback, serialW );
+            compat_len += swprintf( compat + compat_len, ARRAY_SIZE(compat) - compat_len,
+                                    L"USBSTOR\\DISK&VEN_%s&PROD_%s&REV_1.00",
+                                    vendorW[0] ? vendorW : L"Generic",
+                                    productW[0] ? productW : fallback ) + 1;
+            compat_len += swprintf( compat + compat_len, ARRAY_SIZE(compat) - compat_len,
+                                    L"USBSTOR\\DISK&VEN_%s&PROD_%s",
+                                    vendorW[0] ? vendorW : L"Generic",
+                                    productW[0] ? productW : fallback ) + 1;
+            compat_len += swprintf( compat + compat_len, ARRAY_SIZE(compat) - compat_len,
+                                    L"USBSTOR\\DISK&VEN_%s",
+                                    vendorW[0] ? vendorW : L"Generic" ) + 1;
+            compat_len += swprintf( compat + compat_len, ARRAY_SIZE(compat) - compat_len,
+                                    L"USBSTOR\\Disk" ) + 1;
+            compat_len += swprintf( compat + compat_len, ARRAY_SIZE(compat) - compat_len,
+                                    L"USBSTOR\\RAW" ) + 1;
+            compat[compat_len] = 0;
+            swprintf( hw, ARRAY_SIZE(hw), L"USBSTOR\\DISK&VEN_%s&PROD_%s&REV_1.00",
+                      vendorW[0] ? vendorW : L"Generic",
+                      productW[0] ? productW : fallback );
             SETUPDI_AddSynthesizedDevice( set, &guid_diskdrive_class, &guid_disk_interface,
-                                          child_instance, desc_str, friendly, vendor_disp, hw,
-                                          L"USBSTOR", loc, L"USBSTOR", usb_compat_ids,
-                                          sizeof(usb_compat_ids), pdpath, devnum );
+                                          disk_instance, desc_str, friendly, vendor_disp, hw,
+                                          L"disk", loc, L"USBSTOR", compat,
+                                          (compat_len + 1) * sizeof(WCHAR), pdpath, devnum );
         }
         else
         {

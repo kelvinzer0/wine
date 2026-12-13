@@ -2096,6 +2096,14 @@ static BOOL device_is_child_of( const struct device *dev, const struct device *p
     if (!get_device_property( HKEY_LOCAL_MACHINE, dev, &prop ) && !wcsicmp( buf, parent_id ))
         return TRUE;
 
+    /* USBSTOR disk child of a USB parent: enumerator USBSTOR and
+     * the instance (serial) starts with the parent's instance. */
+    if (!wcsicmp( dev->enumerator, L"USBSTOR" ) && !wcsicmp( parent->enumerator, L"USB" ))
+    {
+        size_t slen = wcslen( parent->instance );
+        if (slen && !wcsnicmp( dev->instance, parent->instance, slen )) return TRUE;
+    }
+
     /* USB composite convention: the child device id is the parent
      * device id plus an "&MI_xx" function suffix, same instance. */
     if (!wcsicmp( dev->enumerator, parent->enumerator ) &&
