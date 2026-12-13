@@ -154,6 +154,7 @@ static DWORD get_mountmgr_drive_type( LPCWSTR root )
                 break;
             }
         }
+        TRACE( "mountmgr drive type for %s: letter %c\n", debugstr_w(root), letter ? letter : '?' );
         if (!letter) return DRIVE_UNKNOWN;
         data.letter = letter;
     }
@@ -616,6 +617,12 @@ UINT WINAPI DECLSPEC_HOTPATCH GetDriveTypeW( LPCWSTR root )
     {
         SetLastError( RtlNtStatusToDosError(status) );
         ret = DRIVE_UNKNOWN;
+        /* A GUID volume root that mountmgr knows under a drive
+         * letter is a fixed drive even if the volume query itself
+         * is unsupported (e.g. raw, unformatted volumes). */
+        if (root && wcsstr( root, L"Volume{" ) &&
+            get_mountmgr_drive_type( root ) == DRIVE_FIXED)
+            ret = DRIVE_FIXED;
     }
     else
     {
@@ -625,6 +632,11 @@ UINT WINAPI DECLSPEC_HOTPATCH GetDriveTypeW( LPCWSTR root )
         case FILE_DEVICE_VIRTUAL_DISK:        ret = DRIVE_RAMDISK; break;
         case FILE_DEVICE_NETWORK_FILE_SYSTEM: ret = DRIVE_REMOTE; break;
         case FILE_DEVICE_DISK_FILE_SYSTEM:
+        /* Wine's ntdll reports block-device-backed volumes (whose
+         * unix_mount is a block device, not a directory) as
+         * FILE_DEVICE_DISK rather than FILE_DEVICE_DISK_FILE_SYSTEM.
+         * For drive-type purposes both mean a local disk volume. */
+        case FILE_DEVICE_DISK:
             if (info.Characteristics & FILE_REMOTE_DEVICE) ret = DRIVE_REMOTE;
             else if (info.Characteristics & FILE_REMOVABLE_MEDIA) ret = DRIVE_REMOVABLE;
             else if ((ret = get_mountmgr_drive_type( root )) == DRIVE_UNKNOWN) ret = DRIVE_FIXED;
