@@ -55,6 +55,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(fmifs);
 #ifndef BLKSSZGET
 #define BLKSSZGET _IO(0x12, 104)
 #endif
+#ifndef BLKRRPART
+#define BLKRRPART _IO(0x12, 95)
+#endif
 #ifndef BLKGETSIZE64
 #define BLKGETSIZE64 _IOR(0x12, 114, size_t)
 #endif
@@ -491,6 +494,55 @@ static void ensure_mounted( const char *device, const char *fstype, const char *
     }
 }
 
+/* Force kernel partition rescan on whole disks. After a layout
+ * rewrite the kernel defers rescanning (and /dev/sdXN node
+ * creation) while the physical drive handle is open, so the new
+ * partition node may not exist yet when we try to resolve it. */
+static void reread_all_partitions( void )
+{
+    DIR *dir = opendir( "/dev" );
+    struct dirent *de;
+
+    if (!dir) return;
+    while ((de = readdir( dir )))
+    {
+        const char *n = de->d_name;
+        size_t len = strlen( n );
+        BOOL whole = FALSE;
+        char path[256];
+        int fd;
+
+        if (((n[0] == 's' && n[1] == 'd') || (n[0] == 'v' && n[1] == 'd') ||
+             (n[0] == 'x' && n[1] == 'v' && n[2] == 'd')) && len >= 3 &&
+            isalpha( (unsigned char)n[len-1]) && (len == 3 || isalpha( (unsigned char)n[2] )))
+            whole = TRUE;
+        else if (!strncmp( n, "nvme", 4 ))
+        {
+            const char *p = n + len;
+
+            while (p > n && isdigit( (unsigned char)p[-1] )) p--;
+            whole = p > n && p[-1] == 'n'; /* nvmeXnY, not ...pN partitions */
+        }
+        else if (!strncmp( n, "mmcblk", 6 ))
+        {
+            const char *p = n + len;
+
+            while (p > n && isdigit( (unsigned char)p[-1] )) p--;
+            whole = p > n && p[-1] == 'k'; /* mmcblkN, not mmcblkNpN partitions */
+        }
+        if (!whole) continue;
+        snprintf( path, sizeof(path), "/dev/%s", n );
+        fd = open( path, O_RDONLY );
+        if (fd >= 0)
+        {
+            if (ioctl( fd, BLKRRPART ) == 0)
+                TRACE( "fmifs: reread partitions on %s\n", path );
+            close( fd );
+        }
+    }
+    closedir( dir );
+}
+
 static NTSTATUS format_volume( void *args )
 {
     struct format_volume_params *params = args;
@@ -523,6 +575,9 @@ static NTSTATUS format_volume( void *args )
     if (!strcasecmp( params->filesystem, "FAT12" )) fat_bits = 12;
     else if (!strcasecmp( params->filesystem, "FAT16" )) fat_bits = 16;
     else if (!strcasecmp( params->filesystem, "FAT32" )) fat_bits = 32;
+
+    reread_all_partitions();
+    usleep( 200000 );
 
     if (params->drive_letter && resolve_letter_device( params->drive_letter, device, sizeof(device) ))
         TRACE( "fmifs: letter %c -> %s\n", params->drive_letter, device );

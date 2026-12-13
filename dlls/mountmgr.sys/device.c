@@ -2757,7 +2757,7 @@ static void rescan_disk_volumes( struct disk_device *dev )
     char *whole = get_whole_disk_unix_device( dev );
     unsigned char *layout;
     unsigned int layout_len = 0;
-    DWORD style, count, i;
+    DWORD count, i;
 
     if (!whole) return;
     layout = malloc( 48 + 128 * 144 );
@@ -2768,7 +2768,6 @@ static void rescan_disk_volumes( struct disk_device *dev )
         free( whole );
         return;
     }
-    style = *(DWORD *)(layout + 0);
     count = *(DWORD *)(layout + 4);
 
     for (i = 0; i < count && i < 128; i++)
@@ -2810,24 +2809,31 @@ static void rescan_disk_volumes( struct disk_device *dev )
             mount_point = mnt_copy;
         }
 
-        if (style == 1) /* GPT: PartitionId GUID */
-            memcpy( &guid, e + 48, sizeof(guid) );
-        else /* MBR: deterministic GUID from disk path + offset + index */
+        /* Windows mountmgr generates the volume GUID name randomly
+         * once and persists it in the MountedDevices registry
+         * database keyed by disk identity + partition offset, so
+         * it survives formatting and repartitioning at the same
+         * offset (it is NOT the GPT PartitionId). Mirror that
+         * observable persistence with a deterministic hash of
+         * disk serial (falling back to the whole-disk path) and
+         * partition offset. */
         {
             ULONGLONG off = *(ULONGLONG *)(e + 8);
             unsigned long hash = 2166136261u;
             const char *p;
+            const char *disk_id = (dev->disk_serial && dev->disk_serial[0])
+                                  ? dev->disk_serial : whole;
 
-            for (p = whole; *p; p++) { hash ^= (unsigned char)*p; hash *= 16777619u; }
-            hash ^= (unsigned long)(off & 0xffffffff) + (unsigned long)(off >> 32) * 31u + i;
+            for (p = disk_id; *p; p++) { hash ^= (unsigned char)*p; hash *= 16777619u; }
+            hash ^= (unsigned long)(off & 0xffffffff) + (unsigned long)(off >> 32) * 31u;
             hash *= 16777619u;
             memset( &guid, 0, sizeof(guid) );
             guid.Data1 = hash;
-            guid.Data2 = (WORD)(hash >> 16) ^ (WORD)(i + 1);
+            guid.Data2 = (WORD)(hash >> 16);
             guid.Data3 = (WORD)(hash >> 8) ^ 0x4000;
             guid.Data4[0] = 0x80;
             guid.Data4[1] = (BYTE)(hash >> 24);
-            guid.Data4[2] = (BYTE)i;
+            guid.Data4[2] = (BYTE)(off >> 40);
             if (!guid.Data1 && !guid.Data2 && !guid.Data3) guid.Data1 = 1;
         }
 
