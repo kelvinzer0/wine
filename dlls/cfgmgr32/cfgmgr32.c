@@ -2076,10 +2076,77 @@ CONFIGRET WINAPI CM_Get_DevNode_Property_Keys( DEVINST node, DEVPROPKEY *keys, U
 /***********************************************************************
  *             CM_Get_Child_Ex  (cfgmgr32.@)
  */
+static void build_device_id( const struct device *dev, WCHAR *buffer, size_t len )
+{
+    size_t path_len = swprintf( buffer, len, L"%s", dev->enumerator );
+
+    if (*dev->device) path_len += swprintf( buffer + path_len, len - path_len, L"\\%s", dev->device );
+    if (*dev->instance) path_len += swprintf( buffer + path_len, len - path_len, L"\\%s", dev->instance );
+}
+
+static BOOL device_is_child_of( const struct device *dev, const struct device *parent,
+                                const WCHAR *parent_id )
+{
+    WCHAR buf[MAX_DEVICE_ID_LEN];
+    DEVPROPTYPE type;
+    DWORD size = sizeof(buf);
+    struct property prop;
+
+    init_property( &prop, &DEVPKEY_Device_Parent, &type, (BYTE *)buf, &size, TRUE );
+    if (!get_device_property( HKEY_LOCAL_MACHINE, dev, &prop ) && !wcsicmp( buf, parent_id ))
+        return TRUE;
+
+    /* USB composite convention: the child device id is the parent
+     * device id plus an "&MI_xx" function suffix, same instance. */
+    if (!wcsicmp( dev->enumerator, parent->enumerator ) &&
+        !wcsicmp( dev->instance, parent->instance ))
+    {
+        size_t plen = wcslen( parent->device );
+        if (!wcsnicmp( dev->device, parent->device, plen ) && dev->device[plen] == '&')
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static struct device *snapshot_devnodes( UINT *count )
+{
+    struct device *snapshot;
+
+    EnterCriticalSection( &devnode_cs );
+    *count = devnodes_count;
+    snapshot = *count ? malloc( *count * sizeof(*snapshot) ) : NULL;
+    if (snapshot) memcpy( snapshot, devnodes, *count * sizeof(*snapshot) );
+    LeaveCriticalSection( &devnode_cs );
+    return snapshot;
+}
+
 CONFIGRET WINAPI CM_Get_Child_Ex( DEVINST *child, DEVINST node, ULONG flags, HMACHINE machine )
 {
-    FIXME( "child %p, node %#lx, flags %#lx, machine %p stub!\n", child, node, flags, machine );
-    return CR_SUCCESS;
+    struct device parent, *snapshot;
+    WCHAR parent_id[3 * MAX_PATH];
+    UINT count, i;
+
+    TRACE( "child %p, node %#lx, flags %#lx, machine %p\n", child, node, flags, machine );
+    if (machine) FIXME( "machine %p not implemented!\n", machine );
+    if (!child) return CR_INVALID_POINTER;
+    *child = 0;
+    if (devnode_get_device( node, &parent )) return CR_INVALID_DEVNODE;
+
+    build_device_id( &parent, parent_id, ARRAY_SIZE(parent_id) );
+    if (!(snapshot = snapshot_devnodes( &count ))) return CR_NO_SUCH_DEVNODE;
+
+    for (i = 0; i < count; i++)
+    {
+        if (i + 1 == node) continue;
+        if (device_is_child_of( &snapshot[i], &parent, parent_id ))
+        {
+            *child = i + 1;
+            free( snapshot );
+            return CR_SUCCESS;
+        }
+    }
+    free( snapshot );
+    return CR_NO_SUCH_DEVNODE;
 }
 
 /***********************************************************************
@@ -2131,8 +2198,58 @@ CONFIGRET WINAPI CM_Get_DevNode_Status( ULONG *status, ULONG *problem, DEVINST n
  */
 CONFIGRET WINAPI CM_Get_Sibling_Ex( DEVINST *sibling, DEVINST node, ULONG flags, HMACHINE machine )
 {
-    FIXME( "sibling %p, node %#lx, flags %#lx, machine %p stub!\n", sibling, node, flags, machine );
-    return CR_FAILURE;
+    struct device dev, *snapshot;
+    WCHAR parent_id[MAX_DEVICE_ID_LEN];
+    DEVPROPTYPE type;
+    DWORD size = sizeof(parent_id);
+    struct property prop;
+    UINT count, i;
+    BOOL have_parent;
+
+    TRACE( "sibling %p, node %#lx, flags %#lx, machine %p\n", sibling, node, flags, machine );
+    if (machine) FIXME( "machine %p not implemented!\n", machine );
+    if (!sibling) return CR_INVALID_POINTER;
+    *sibling = 0;
+    if (devnode_get_device( node, &dev )) return CR_INVALID_DEVNODE;
+
+    init_property( &prop, &DEVPKEY_Device_Parent, &type, (BYTE *)parent_id, &size, TRUE );
+    if (!(snapshot = snapshot_devnodes( &count ))) return CR_NO_SUCH_DEVNODE;
+    have_parent = !get_device_property( HKEY_LOCAL_MACHINE, &dev, &prop );
+
+    for (i = node; i < count; i++)
+    {
+        WCHAR buf[MAX_DEVICE_ID_LEN];
+        DEVPROPTYPE type2;
+        DWORD size2 = sizeof(buf);
+        struct property prop2;
+        const WCHAR *amp1, *amp2;
+
+        init_property( &prop2, &DEVPKEY_Device_Parent, &type2, (BYTE *)buf, &size2, TRUE );
+        if (have_parent &&
+            !get_device_property( HKEY_LOCAL_MACHINE, &snapshot[i], &prop2 ) &&
+            !wcsicmp( buf, parent_id ))
+        {
+            *sibling = i + 1;
+            free( snapshot );
+            return CR_SUCCESS;
+        }
+
+        /* USB composite siblings share enumerator/instance and the
+         * device-id prefix up to the '&' function suffix. */
+        amp1 = wcschr( dev.device, '&' );
+        amp2 = wcschr( snapshot[i].device, '&' );
+        if (amp1 && amp2 && (amp1 - dev.device) == (amp2 - snapshot[i].device) &&
+            !wcsicmp( snapshot[i].enumerator, dev.enumerator ) &&
+            !wcsicmp( snapshot[i].instance, dev.instance ) &&
+            !wcsnicmp( dev.device, snapshot[i].device, amp1 - dev.device ))
+        {
+            *sibling = i + 1;
+            free( snapshot );
+            return CR_SUCCESS;
+        }
+    }
+    free( snapshot );
+    return CR_NO_SUCH_DEVNODE;
 }
 
 /***********************************************************************
