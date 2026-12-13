@@ -1,0 +1,8 @@
+MODULE    = fmifs.dll
+UNIXLIB   = fmifs.so
+IMPORTLIB = fmifs
+IMPORTS   = advapi32
+
+SOURCES = \
+	fmifs.c \
+	unixlib.c

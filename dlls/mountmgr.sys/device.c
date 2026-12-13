@@ -2340,6 +2340,83 @@ static NTSTATUS set_drive_layout( struct disk_device *dev, unsigned char *buf,
     return status;
 }
 
+/* Resolve a volume device to its physical disk number, partition
+ * starting offset and partition size (for VOLUME_DISK_EXTENTS and
+ * FSCTL_GET_RETRIEVAL_POINTERS). */
+static NTSTATUS get_volume_extent( struct disk_device *dev, DWORD *disk_number_out,
+                                   ULONGLONG *starting_offset_out, ULONGLONG *partition_size_out )
+{
+    char *whole, *part_path;
+    ULONGLONG part_size = 0, starting_offset = 0;
+    DWORD disk_number = dev->devnum.DeviceNumber;
+    unsigned char *layout = NULL;
+    unsigned int layout_len = 0;
+    UINT n;
+
+    *disk_number_out = disk_number;
+    *starting_offset_out = 0;
+    *partition_size_out = 0;
+
+    whole = get_whole_disk_unix_device( dev );
+    part_path = dev->unix_device;
+    if (part_path)
+    {
+        struct disk_read_params params = { part_path, 0, NULL, 0, 0, &part_size };
+        MOUNTMGR_CALL( disk_read, &params );
+    }
+    if (!whole) return STATUS_NOT_SUPPORTED;
+
+    for (n = 0; n < 16; n++)
+    {
+        UNICODE_STRING name;
+        WCHAR namebuf[32];
+        FILE_OBJECT *file_obj;
+        DEVICE_OBJECT *obj;
+        struct disk_device *d;
+        char *w2;
+
+        swprintf( namebuf, ARRAY_SIZE(namebuf), L"\\Device\\Harddisk%u", n );
+        name.Buffer = namebuf;
+        name.Length = lstrlenW( namebuf ) * sizeof(WCHAR);
+        name.MaximumLength = sizeof(namebuf);
+        if (IoGetDeviceObjectPointer( &name, FILE_READ_DATA, &file_obj, &obj )) continue;
+        d = obj->DeviceExtension;
+        w2 = (d && d->type == DEVICE_HARDDISK) ? get_whole_disk_unix_device( d ) : NULL;
+        {
+            BOOL matched = w2 && !strcmp( w2, whole );
+
+            if (matched) disk_number = n;
+            free( w2 );
+            ObDereferenceObject( file_obj );
+            if (matched) break;
+        }
+    }
+
+    layout = malloc( 48 + 128 * 144 );
+    if (layout && !get_drive_layout_ex( dev, layout, 48 + 128 * 144, &layout_len ) && layout_len >= 48)
+    {
+        DWORD count = *(DWORD *)(layout + 4), i;
+
+        for (i = 0; i < count && i < 128; i++)
+        {
+            unsigned char *e = layout + 48 + (size_t)i * 144;
+
+            if (part_size && *(ULONGLONG *)(e + 16) == part_size)
+            {
+                starting_offset = *(ULONGLONG *)(e + 8);
+                break;
+            }
+        }
+    }
+    free( layout );
+    free( whole );
+
+    *disk_number_out = disk_number;
+    *starting_offset_out = starting_offset;
+    *partition_size_out = part_size;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
 {
     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation( irp );
@@ -2413,9 +2490,9 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
     }
     case IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS:
     {
-        struct size_info size_info = { 0, 0, 0, 0, 0 };
-        struct get_volume_size_info_params params;
         VOLUME_DISK_EXTENTS info = { 0 };
+        DWORD disk_number;
+        ULONGLONG starting_offset, part_size;
 
         if (!dev->volume)
         {
@@ -2429,21 +2506,13 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
             status = STATUS_INVALID_PARAMETER;
             break;
         }
-        FIXME( "IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS semi-stub.\n" );
 
+        get_volume_extent( dev, &disk_number, &starting_offset, &part_size );
         info.NumberOfDiskExtents = 1;
-        info.Extents[0].DiskNumber = dev->devnum.DeviceNumber;
-        info.Extents[0].StartingOffset.QuadPart = 0;
+        info.Extents[0].DiskNumber = disk_number;
+        info.Extents[0].StartingOffset.QuadPart = starting_offset;
+        info.Extents[0].ExtentLength.QuadPart = part_size;
 
-        params.unix_mount = dev->volume->unix_mount;
-        params.info = &size_info;
-
-        if ((status = MOUNTMGR_CALL( get_volume_size_info, &params )) == STATUS_SUCCESS)
-        {
-            info.Extents[0].ExtentLength.QuadPart = size_info.total_allocation_units
-                                                    * size_info.sectors_per_allocation_unit
-                                                    * size_info.bytes_per_sector;
-        }
         memcpy( irp->AssociatedIrp.SystemBuffer, &info, sizeof(info) );
         irp->IoStatus.Information = sizeof(info);
         status = STATUS_SUCCESS;
@@ -2535,8 +2604,16 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
     case FSCTL_GET_RETRIEVAL_POINTERS:
     {
         RETRIEVAL_POINTERS_BUFFER *buffer = (RETRIEVAL_POINTERS_BUFFER *)irp->UserBuffer;
+        struct size_info size_info = { 0, 0, 0, 0, 0 };
+        struct get_volume_size_info_params params;
+        ULONGLONG starting_offset, part_size, cluster_bytes = 512, starting_vcn;
+        DWORD disk_number;
 
-        FIXME("FSCTL_GET_RETRIEVAL_POINTERS stub\n");
+        if (!dev->volume)
+        {
+            status = STATUS_INVALID_DEVICE_REQUEST;
+            break;
+        }
 
         if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(RETRIEVAL_POINTERS_BUFFER))
         {
@@ -2544,10 +2621,19 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
             break;
         }
 
+        starting_vcn = buffer->StartingVcn.QuadPart;
+        get_volume_extent( dev, &disk_number, &starting_offset, &part_size );
+        params.unix_mount = dev->volume->unix_mount;
+        params.info = &size_info;
+        if (dev->volume->unix_mount &&
+            !MOUNTMGR_CALL( get_volume_size_info, &params ) &&
+            size_info.bytes_per_sector && size_info.sectors_per_allocation_unit)
+            cluster_bytes = (ULONGLONG)size_info.bytes_per_sector * size_info.sectors_per_allocation_unit;
+
         buffer->ExtentCount = 1;
-        buffer->StartingVcn.QuadPart = 1;
-        buffer->Extents[0].NextVcn.QuadPart = 0;
-        buffer->Extents[0].Lcn.QuadPart = 0;
+        buffer->StartingVcn.QuadPart = starting_vcn;
+        buffer->Extents[0].Lcn.QuadPart = starting_offset / cluster_bytes + starting_vcn;
+        buffer->Extents[0].NextVcn.QuadPart = starting_vcn + (cluster_bytes ? part_size / cluster_bytes : 0);
         irp->IoStatus.Information = sizeof(RETRIEVAL_POINTERS_BUFFER);
         status = STATUS_SUCCESS;
         break;
@@ -2570,6 +2656,16 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
         break;
     case FSCTL_UNLOCK_VOLUME:
         if (dev->lock_count) dev->lock_count--;
+        status = STATUS_SUCCESS;
+        break;
+    case FSCTL_ALLOW_EXTENDED_DASD_IO:
+        /* Wine imposes no DASD boundary checks, so this is a no-op. */
+        status = STATUS_SUCCESS;
+        break;
+    case IOCTL_STORAGE_CHECK_VERIFY:
+    case IOCTL_STORAGE_CHECK_VERIFY2:
+    case IOCTL_DISK_CHECK_VERIFY:
+        /* The device object exists, so media is present. */
         status = STATUS_SUCCESS;
         break;
     case IOCTL_SCSI_PASS_THROUGH:

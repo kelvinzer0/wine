@@ -29,6 +29,11 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(mountmgr);
 
+#ifndef IOCTL_MOUNTMGR_SET_AUTO_MOUNT
+#define IOCTL_MOUNTMGR_SET_AUTO_MOUNT   CTL_CODE(MOUNTMGRCONTROLTYPE, 12, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_MOUNTMGR_QUERY_AUTO_MOUNT CTL_CODE(MOUNTMGRCONTROLTYPE, 13, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#endif
+
 #define MIN_ID_LEN     4
 
 struct mount_point
@@ -43,6 +48,7 @@ struct mount_point
 
 static struct list mount_points_list = LIST_INIT(mount_points_list);
 static HKEY mount_key;
+static BOOL auto_mount = TRUE;
 
 void set_mount_point_id( struct mount_point *mount, const void *id, unsigned int id_len )
 {
@@ -541,6 +547,24 @@ static NTSTATUS WINAPI mountmgr_ioctl( DEVICE_OBJECT *device, IRP *irp )
             irp->IoStatus.Information = info;
         }
         else status = STATUS_INVALID_PARAMETER;
+        break;
+    case IOCTL_MOUNTMGR_SET_AUTO_MOUNT:
+        if (irpsp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(BOOL))
+        {
+            auto_mount = *(BOOL *)irp->AssociatedIrp.SystemBuffer;
+            status = STATUS_SUCCESS;
+        }
+        else status = STATUS_INVALID_PARAMETER;
+        irp->IoStatus.Information = 0;
+        break;
+    case IOCTL_MOUNTMGR_QUERY_AUTO_MOUNT:
+        if (irpsp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(BOOL))
+        {
+            *(BOOL *)irp->AssociatedIrp.SystemBuffer = auto_mount;
+            irp->IoStatus.Information = sizeof(BOOL);
+            status = STATUS_SUCCESS;
+        }
+        else status = STATUS_BUFFER_TOO_SMALL;
         break;
     default:
         FIXME( "ioctl %lx not supported\n", irpsp->Parameters.DeviceIoControl.IoControlCode );
