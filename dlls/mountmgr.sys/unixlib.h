@@ -163,6 +163,8 @@ struct disk_read_params
     ULONGLONG *disk_size;   /* optional: receives whole-device size in bytes */
     char transport[16];     /* out: sysfs transport ("usb", "sata", ...) or "" */
     unsigned int removable; /* out: 1/0 from sysfs, (unsigned)-1 if unknown */
+    char usb_vendor[64];    /* out: USB manufacturer string, or "" */
+    char usb_product[64];   /* out: USB product string, or "" */
 };
 
 struct dismount_params

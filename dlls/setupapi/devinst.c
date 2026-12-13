@@ -40,6 +40,7 @@
 #include "wine/list.h"
 #include "cfgmgr32.h"
 #include "winioctl.h"
+#include "ntddstor.h"
 #include "rpc.h"
 #include "rpcdce.h"
 #include "cguid.h"
@@ -2119,6 +2120,153 @@ static BOOL is_valid_enumerator(const WCHAR *enumerator)
 /***********************************************************************
  *              SetupDiGetClassDevsExW (SETUPAPI.@)
  */
+/* Synthesize device interfaces for physical drives when the requested
+ * interface class is the USB-device or disk class. Wine has no USB hub
+ * bus driver enumerating host USB devices, so enumeration through the
+ * registry finds nothing and tools such as Rufus (which query
+ * GUID_DEVINTERFACE_USB_DEVICE first, then the disk class) see no
+ * drives at all. Probing the drives directly and exposing them under
+ * the requested class, with the "\\.\PhysicalDriveN" path that the
+ * storage stack (mountmgr) serves, mirrors what a Windows hub/PnP
+ * stack would return. */
+static const GUID guid_usb_device_interface =
+    {0xf18a0e88, 0xc30c, 0x11d0, {0x88, 0x15, 0x00, 0xa0, 0xc9, 0x06, 0xbe, 0xd8}};
+static const GUID guid_disk_interface =
+    {0x53f56307, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}};
+static const GUID guid_diskdrive_class =
+    {0x4d36e967, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+
+static void sanitize_instance_part( WCHAR *dst, size_t len, const char *src )
+{
+    size_t i = 0;
+
+    if (src) for (; src[i] && i + 1 < len; i++)
+    {
+        char c = src[i];
+        dst[i] = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')
+                 ? (WCHAR)(unsigned char)c : L'_';
+    }
+    dst[i] = 0;
+}
+
+static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
+        const GUID *class, const WCHAR *enumstr )
+{
+    BOOL usb_only;
+    UINT i;
+
+    if (enumstr && wcsicmp( enumstr, L"USB" ) && wcsicmp( enumstr, L"SCSI" )) return;
+    if (IsEqualGUID( class, &guid_usb_device_interface )) usb_only = TRUE;
+    else if (IsEqualGUID( class, &guid_disk_interface )) usb_only = FALSE;
+    else return;
+
+    for (i = 0; i < 16; i++)
+    {
+        WCHAR pdpath[32], instanceid[256], vendorW[64], productW[64], serialW[64];
+        WCHAR vendor_disp[64], product_disp[64], desc_str[96], friendly[128];
+        BYTE buf[1024];
+        STORAGE_PROPERTY_QUERY query;
+        STORAGE_DEVICE_DESCRIPTOR *desc;
+        DWORD returned = 0;
+        HANDLE handle;
+        struct device *device;
+        struct device_iface *iface;
+        const char *vendor = NULL, *product = NULL, *serial = NULL;
+        WCHAR fallback[32];
+
+        swprintf( pdpath, ARRAY_SIZE(pdpath), L"\\\\.\\PhysicalDrive%u", i );
+        handle = CreateFileW( pdpath, GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL );
+        if (handle == INVALID_HANDLE_VALUE) continue;
+
+        query.PropertyId = StorageDeviceProperty;
+        query.QueryType = PropertyStandardQuery;
+        if (!DeviceIoControl( handle, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
+                              buf, sizeof(buf), &returned, NULL ) ||
+            returned < sizeof(STORAGE_DEVICE_DESCRIPTOR))
+        {
+            CloseHandle( handle );
+            continue;
+        }
+        desc = (STORAGE_DEVICE_DESCRIPTOR *)buf;
+        if (usb_only && desc->BusType != BusTypeUsb)
+        {
+            CloseHandle( handle );
+            continue;
+        }
+        if (desc->VendorIdOffset && desc->VendorIdOffset < returned)
+            vendor = (const char *)desc + desc->VendorIdOffset;
+        if (desc->ProductIdOffset && desc->ProductIdOffset < returned)
+            product = (const char *)desc + desc->ProductIdOffset;
+        if (desc->SerialNumberOffset && desc->SerialNumberOffset < returned)
+            serial = (const char *)desc + desc->SerialNumberOffset;
+
+        vendor_disp[0] = product_disp[0] = 0;
+        if (vendor) MultiByteToWideChar( CP_ACP, 0, vendor, -1, vendor_disp, ARRAY_SIZE(vendor_disp) );
+        if (product) MultiByteToWideChar( CP_ACP, 0, product, -1, product_disp, ARRAY_SIZE(product_disp) );
+        sanitize_instance_part( vendorW, ARRAY_SIZE(vendorW), vendor );
+        sanitize_instance_part( productW, ARRAY_SIZE(productW), product );
+        sanitize_instance_part( serialW, ARRAY_SIZE(serialW), serial );
+        swprintf( fallback, ARRAY_SIZE(fallback), L"PhysicalDrive%u", i );
+        if (!serialW[0]) wcscpy( serialW, fallback );
+
+        if (usb_only)
+            swprintf( instanceid, ARRAY_SIZE(instanceid), L"USB\\VID_0000&PID_0000\\%s", serialW );
+        else
+            swprintf( instanceid, ARRAY_SIZE(instanceid), L"SCSI\\Disk&Ven_%s&Prod_%s\\%s",
+                      vendorW[0] ? vendorW : L"ATA",
+                      productW[0] ? productW : fallback, serialW );
+
+        if (product_disp[0]) wcscpy( desc_str, product_disp );
+        else wcscpy( desc_str, usb_only ? L"USB Mass Storage Device" : L"Disk drive" );
+        if (vendor_disp[0] && product_disp[0])
+            swprintf( friendly, ARRAY_SIZE(friendly), L"%s %s", vendor_disp, product_disp );
+        else if (product_disp[0])
+            wcscpy( friendly, product_disp );
+        else
+            wcscpy( friendly, fallback );
+
+        CloseHandle( handle );
+
+        device = create_device( set, &guid_diskdrive_class, instanceid, FALSE );
+        if (!device) continue;
+
+        if (device->key && device->key != INVALID_HANDLE_VALUE)
+        {
+            WCHAR hw[128], loc[32];
+            DWORD hw_len;
+
+            RegSetValueExW( device->key, L"DeviceDesc", 0, REG_SZ, (const BYTE *)desc_str,
+                            (lstrlenW( desc_str ) + 1) * sizeof(WCHAR) );
+            RegSetValueExW( device->key, L"FriendlyName", 0, REG_SZ, (const BYTE *)friendly,
+                            (lstrlenW( friendly ) + 1) * sizeof(WCHAR) );
+            if (vendor_disp[0])
+                RegSetValueExW( device->key, L"Mfg", 0, REG_SZ, (const BYTE *)vendor_disp,
+                                (lstrlenW( vendor_disp ) + 1) * sizeof(WCHAR) );
+            swprintf( loc, ARRAY_SIZE(loc), L"Port #%u", i );
+            RegSetValueExW( device->key, L"LocationInformation", 0, REG_SZ, (const BYTE *)loc,
+                            (lstrlenW( loc ) + 1) * sizeof(WCHAR) );
+            memset( hw, 0, sizeof(hw) );
+            if (usb_only) wcscpy( hw, L"USB\\VID_0000&PID_0000" );
+            else wcscpy( hw, L"SCSI\\Disk" );
+            hw_len = (lstrlenW( hw ) + 2) * sizeof(WCHAR);
+            RegSetValueExW( device->key, L"HardwareID", 0, REG_MULTI_SZ, (const BYTE *)hw, hw_len );
+            RegSetValueExW( device->key, L"Service", 0, REG_SZ,
+                            (const BYTE *)(usb_only ? L"USBSTOR" : L"disk"),
+                            (lstrlenW( usb_only ? L"USBSTOR" : L"disk" ) + 1) * sizeof(WCHAR) );
+        }
+
+        iface = SETUPDI_CreateDeviceInterface( device, class, NULL );
+        if (iface)
+        {
+            free( iface->symlink );
+            iface->symlink = wcsdup( pdpath );
+        }
+    }
+}
+
 HDEVINFO WINAPI SetupDiGetClassDevsExW(const GUID *class, PCWSTR enumstr, HWND parent, DWORD flags,
         HDEVINFO deviceset, PCWSTR machine, void *reserved)
 {
@@ -2160,11 +2308,15 @@ HDEVINFO WINAPI SetupDiGetClassDevsExW(const GUID *class, PCWSTR enumstr, HWND p
                 GUID class_guid;
 
                 for (UINT i = 0; !CM_Enumerate_Classes(i, &class_guid, CM_ENUMERATE_CLASSES_INTERFACE); i++)
+                {
                     SETUPDI_EnumerateMatchingInterfaces(set, &class_guid, enumstr, flags);
+                    SETUPDI_EnumerateUsbDiskInterfaces(set, &class_guid, enumstr);
+                }
             }
             else
             {
                 SETUPDI_EnumerateMatchingInterfaces(set, class, enumstr, flags);
+                SETUPDI_EnumerateUsbDiskInterfaces(set, class, enumstr);
             }
         }
         else

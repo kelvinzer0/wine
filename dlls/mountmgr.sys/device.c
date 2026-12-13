@@ -1581,8 +1581,34 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
     case StorageDeviceProperty:
     {
         STORAGE_DEVICE_DESCRIPTOR *descriptor;
+        STORAGE_BUS_TYPE bus_type = BusTypeScsi;
+        BOOL removable = FALSE;
+        char vendor[64] = "", product[64] = "";
+        char *unixdev = get_whole_disk_unix_device( device );
         DWORD len = sizeof(*descriptor);
 
+        if (unixdev)
+        {
+            struct disk_read_params params;
+
+            memset( &params, 0, sizeof(params) );
+            params.unix_device = unixdev;
+            params.removable = (unsigned int)-1;
+            if (!MOUNTMGR_CALL( disk_read, &params ))
+            {
+                if (!strcmp( params.transport, "usb" )) bus_type = BusTypeUsb;
+                else if (!strcmp( params.transport, "sata" )) bus_type = BusTypeSata;
+                else if (!strncmp( unixdev, "/dev/nvme", 9 )) bus_type = BusTypeNvme;
+                else if (!strncmp( unixdev, "/dev/mmcblk", 11 )) bus_type = BusTypeMmc;
+                if (params.removable != (unsigned int)-1) removable = params.removable;
+                else if (bus_type == BusTypeUsb) removable = TRUE;
+                strcpy( vendor, params.usb_vendor );
+                strcpy( product, params.usb_product );
+            }
+            free( unixdev );
+        }
+        if (vendor[0]) len += strlen( vendor ) + 1;
+        if (product[0]) len += strlen( product ) + 1;
         if (device->disk_serial) len += strlen( device->disk_serial ) + 1;
 
         if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(STORAGE_DESCRIPTOR_HEADER))
@@ -1597,28 +1623,7 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
         }
         else
         {
-            STORAGE_BUS_TYPE bus_type = BusTypeScsi;
-            BOOL removable = FALSE;
-            char *unixdev = get_whole_disk_unix_device( device );
-
-            if (unixdev)
-            {
-                struct disk_read_params params;
-
-                memset( &params, 0, sizeof(params) );
-                params.unix_device = unixdev;
-                params.removable = (unsigned int)-1;
-                if (!MOUNTMGR_CALL( disk_read, &params ))
-                {
-                    if (!strcmp( params.transport, "usb" )) bus_type = BusTypeUsb;
-                    else if (!strcmp( params.transport, "sata" )) bus_type = BusTypeSata;
-                    else if (!strncmp( unixdev, "/dev/nvme", 9 )) bus_type = BusTypeNvme;
-                    else if (!strncmp( unixdev, "/dev/mmcblk", 11 )) bus_type = BusTypeMmc;
-                    if (params.removable != (unsigned int)-1) removable = params.removable;
-                    else if (bus_type == BusTypeUsb) removable = TRUE;
-                }
-                free( unixdev );
-            }
+            DWORD offset = sizeof(*descriptor);
 
             memset( irp->AssociatedIrp.SystemBuffer, 0, irpsp->Parameters.DeviceIoControl.OutputBufferLength );
             descriptor = irp->AssociatedIrp.SystemBuffer;
@@ -1628,16 +1633,28 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
             descriptor->DeviceTypeModifier = 0;
             descriptor->RemovableMedia = removable;
             descriptor->CommandQueueing = FALSE;
-            descriptor->VendorIdOffset = 0;
-            descriptor->ProductIdOffset = 0;
             descriptor->ProductRevisionOffset = 0;
             descriptor->BusType = bus_type;
             descriptor->RawPropertiesLength = 0;
+            if (vendor[0])
+            {
+                descriptor->VendorIdOffset = offset;
+                strcpy( (char *)descriptor + offset, vendor );
+                offset += strlen( vendor ) + 1;
+            }
+            else descriptor->VendorIdOffset = 0;
+            if (product[0])
+            {
+                descriptor->ProductIdOffset = offset;
+                strcpy( (char *)descriptor + offset, product );
+                offset += strlen( product ) + 1;
+            }
+            else descriptor->ProductIdOffset = 0;
             if (!device->disk_serial) descriptor->SerialNumberOffset = 0;
             else
             {
-                descriptor->SerialNumberOffset = sizeof(*descriptor);
-                strcpy( (char *)descriptor + descriptor->SerialNumberOffset, device->disk_serial );
+                descriptor->SerialNumberOffset = offset;
+                strcpy( (char *)descriptor + offset, device->disk_serial );
             }
             irp->IoStatus.Information = len;
             status = STATUS_SUCCESS;

@@ -884,6 +884,23 @@ done:
     return status;
 }
 
+static void read_sysfs_text( const char *path, char *buf, size_t size )
+{
+    int fd = open( path, O_RDONLY );
+    ssize_t r;
+
+    if (!size) return;
+    buf[0] = 0;
+    if (fd < 0) return;
+    r = read( fd, buf, size - 1 );
+    close( fd );
+    if (r > 0)
+    {
+        buf[r] = 0;
+        buf[strcspn( buf, "\n" )] = 0;
+    }
+}
+
 /* Read raw sectors from a whole-disk unix device (for partition-table
  * parsing) and optionally report the whole-device size. */
 static NTSTATUS disk_read( void *args )
@@ -896,6 +913,8 @@ static NTSTATUS disk_read( void *args )
     params->ret_size = 0;
     params->transport[0] = 0;
     params->removable = (unsigned int)-1;
+    params->usb_vendor[0] = 0;
+    params->usb_product[0] = 0;
     if (!params->unix_device) return STATUS_INVALID_PARAMETER;
     if (params->size && !buf) return STATUS_INVALID_PARAMETER;
 
@@ -932,6 +951,37 @@ static NTSTATUS disk_read( void *args )
                 if (read( tfd, &c, 1 ) == 1 && (c == '0' || c == '1'))
                     params->removable = (c == '1');
                 close( tfd );
+            }
+        }
+        /* USB vendor/product strings: walk up from the block device's
+         * sysfs dir to the USB device dir (holds idVendor/manufacturer). */
+        {
+            char linkpath[128], resolved[512];
+            int level;
+
+            n = snprintf( linkpath, sizeof(linkpath), "/sys/block/%s/device", base );
+            if (n > 0 && n < (int)sizeof(linkpath) &&
+                realpath( linkpath, resolved ))
+            {
+                for (level = 0; level < 8; level++)
+                {
+                    char vidpath[560];
+                    char *slash = strrchr( resolved, '/' );
+
+                    n = snprintf( vidpath, sizeof(vidpath), "%s/idVendor", resolved );
+                    if (n > 0 && n < (int)sizeof(vidpath) && access( vidpath, F_OK ) == 0)
+                    {
+                        char mpath[560], ppath[560];
+
+                        snprintf( mpath, sizeof(mpath), "%s/manufacturer", resolved );
+                        snprintf( ppath, sizeof(ppath), "%s/product", resolved );
+                        read_sysfs_text( mpath, params->usb_vendor, sizeof(params->usb_vendor) );
+                        read_sysfs_text( ppath, params->usb_product, sizeof(params->usb_product) );
+                        break;
+                    }
+                    if (!slash || slash == resolved) break;
+                    *slash = 0;
+                }
             }
         }
     }
