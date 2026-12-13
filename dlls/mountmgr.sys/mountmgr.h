@@ -95,6 +95,8 @@ extern NTSTATUS add_dos_device( int letter, const char *udi, const char *device,
                                 const char *mount_point, enum device_type type, const GUID *guid,
                                 const char *label, const struct scsi_info *info );
 extern NTSTATUS remove_dos_device( int letter, const char *udi );
+extern NTSTATUS query_unix_path_for_volume_name( const WCHAR *name, WCHAR *out,
+                                                 ULONG outsize, ULONG *written );
 extern NTSTATUS query_unix_drive( void *buff, SIZE_T insize, SIZE_T outsize,
                                   IO_STATUS_BLOCK *iosb );
 

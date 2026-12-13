@@ -1500,6 +1500,62 @@ static void refresh_volume_mount( struct volume *volume )
     }
 }
 
+/* Resolve a volume name containing Volume{guid} to the volume's
+ * current unix mount point (after refreshing it from the host
+ * mount table). Fork-private ioctl handler helper. */
+NTSTATUS query_unix_path_for_volume_name( const WCHAR *name, WCHAR *out, ULONG outsize,
+                                          ULONG *written )
+{
+    struct volume *vol;
+    const WCHAR *guid_part;
+    NTSTATUS status = STATUS_NOT_FOUND;
+
+    *written = 0;
+    guid_part = wcsstr( name, L"Volume{" );
+    if (!guid_part) return STATUS_INVALID_PARAMETER;
+
+    EnterCriticalSection( &device_section );
+    LIST_FOR_EACH_ENTRY( vol, &volumes_list, struct volume, entry )
+    {
+        WCHAR volname[64], segment[64];
+        const WCHAR *end;
+        size_t len;
+
+        swprintf( volname, ARRAY_SIZE(volname),
+                  L"Volume{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+                  (unsigned int)vol->guid.Data1, vol->guid.Data2, vol->guid.Data3,
+                  vol->guid.Data4[0], vol->guid.Data4[1], vol->guid.Data4[2], vol->guid.Data4[3],
+                  vol->guid.Data4[4], vol->guid.Data4[5], vol->guid.Data4[6], vol->guid.Data4[7] );
+        end = wcschr( guid_part, '}' );
+        if (!end) continue;
+        len = (size_t)(end - guid_part) + 1;
+        if (len >= ARRAY_SIZE(segment)) continue;
+        memcpy( segment, guid_part, len * sizeof(WCHAR) );
+        segment[len] = 0;
+        if (lstrcmpiW( segment, volname )) continue;
+
+        refresh_volume_mount( vol );
+        if (!vol->unix_mount) break;
+        len = strlen( vol->unix_mount );
+        if ((len + 1) * sizeof(WCHAR) > outsize)
+        {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        {
+            ULONG wr = 0;
+
+            RtlMultiByteToUnicodeN( out, outsize, &wr, vol->unix_mount,
+                                    (ULONG)strlen( vol->unix_mount ) + 1 );
+            *written = wr;
+        }
+        status = STATUS_SUCCESS;
+        break;
+    }
+    LeaveCriticalSection( &device_section );
+    return status;
+}
+
 NTSTATUS query_unix_drive( void *buff, SIZE_T insize, SIZE_T outsize, IO_STATUS_BLOCK *iosb )
 {
     const struct mountmgr_unix_drive *input = buff;
@@ -2914,7 +2970,19 @@ static NTSTATUS WINAPI disk_create( DEVICE_OBJECT *device, IRP *irp )
     struct disk_device *dev = device->DeviceExtension;
     NTSTATUS status;
 
-    if (dev->type == DEVICE_CDROM || dev->type == DEVICE_DVD)
+    /* Filesystem-style relative opens on a raw block device would
+     * fall through to raw sector reads/writes below and corrupt
+     * the filesystem. Refuse them cleanly; proper file access goes
+     * through the dosdevices unix path translation. */
+    if (dev->type != DEVICE_CDROM && dev->type != DEVICE_DVD &&
+        stack->FileObject->FileName.Length && dev->unix_device &&
+        !strncmp( dev->unix_device, "/dev/", 5 ))
+    {
+        TRACE( "refusing relative open %s on block device %s\n",
+               debugstr_us( &stack->FileObject->FileName ), dev->unix_device );
+        status = STATUS_NOT_SUPPORTED;
+    }
+    else if (dev->type == DEVICE_CDROM || dev->type == DEVICE_DVD)
     {
         struct cdrom_open_params params =
         {

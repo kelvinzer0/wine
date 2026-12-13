@@ -330,6 +330,46 @@ BOOL WINAPI SetVolumeMountPointA( const char *link, const char *target )
     return ret;
 }
 
+/* Fork-private mountmgr ioctl (see dlls/mountmgr.sys). */
+#define IOCTL_MOUNTMGR_QUERY_UNIX_PATH \
+    CTL_CODE( (ULONG)'m', 81, METHOD_BUFFERED, FILE_ANY_ACCESS )
+
+/* For a drive-letter link to a GUID volume, resolve the volume's
+ * live unix mount point and define the dos device directly to it.
+ * A junction to the raw volume device cannot be used for file I/O
+ * in Wine (file opens on the mountmgr device would become raw
+ * sector I/O), whereas a dosdevices symlink to the mounted
+ * directory works like on Windows. Returns TRUE if handled. */
+static BOOL try_set_mount_point_via_unix_path( const WCHAR *link, const WCHAR *target )
+{
+    WCHAR letter, mountpoint[260], devname[3];
+    HANDLE mgr;
+    DWORD returned = 0;
+    BOOL ok;
+
+    if (!link || !target || !wcsstr( target, L"Volume{" )) return FALSE;
+    if (link[0] && link[1] == ':') letter = link[0];
+    else if (link[0] == '\\' && link[1] == '\\' && link[2] == '?' && link[3] == '?' &&
+             link[4] == '\\' && link[5] && link[6] == ':') letter = link[5];
+    else return FALSE;
+    if (!((letter >= 'A' && letter <= 'Z') || (letter >= 'a' && letter <= 'z'))) return FALSE;
+
+    mgr = CreateFileW( L"\\\\.\\MountPointManager", 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, 0, NULL );
+    if (mgr == INVALID_HANDLE_VALUE) return FALSE;
+    ok = DeviceIoControl( mgr, IOCTL_MOUNTMGR_QUERY_UNIX_PATH, (LPVOID)target,
+                          lstrlenW( target ) * sizeof(WCHAR), mountpoint,
+                          sizeof(mountpoint), &returned, NULL );
+    CloseHandle( mgr );
+    if (!ok || !mountpoint[0]) return FALSE;
+
+    TRACE( "mounting %s as %c: via unix path %s\n", debugstr_w(target), letter, debugstr_w(mountpoint) );
+    devname[0] = letter;
+    devname[1] = ':';
+    devname[2] = 0;
+    return DefineDosDeviceW( 0, devname, mountpoint );
+}
+
 /***********************************************************************
  *           SetVolumeMountPointW (KERNEL32.@)
  */
@@ -344,6 +384,8 @@ BOOL WINAPI SetVolumeMountPointW( const WCHAR *link, const WCHAR *target )
     HANDLE file;
 
     TRACE( "link %s, target %s\n", debugstr_w(link), debugstr_w(target) );
+
+    if (try_set_mount_point_via_unix_path( link, target )) return TRUE;
 
     status = RtlDosPathNameToNtPathName_U_WithStatus( link, &nt_link, NULL, NULL );
     if (status) return set_ntstatus( status );
@@ -380,6 +422,16 @@ BOOL WINAPI SetVolumeMountPointW( const WCHAR *link, const WCHAR *target )
     InitializeObjectAttributes( &attr, &nt_link, OBJ_CASE_INSENSITIVE, 0, NULL );
     status = NtCreateFile( &file, GENERIC_WRITE, &attr, &io, NULL, 0, 0, FILE_OPEN_IF,
                            FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE, NULL, 0 );
+    if (status == STATUS_OBJECT_PATH_NOT_FOUND || status == STATUS_OBJECT_NAME_NOT_FOUND)
+    {
+        /* The link is a stale symlink whose target no longer exists
+         * (e.g. a dosdevices letter left pointing at a deleted
+         * partition device). Remove it and retry, mirroring the
+         * mount manager replacing a stale mount point. */
+        NtDeleteFile( &attr );
+        status = NtCreateFile( &file, GENERIC_WRITE, &attr, &io, NULL, 0, 0, FILE_OPEN_IF,
+                               FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE, NULL, 0 );
+    }
     RtlFreeUnicodeString( &nt_link );
     if (status)
     {

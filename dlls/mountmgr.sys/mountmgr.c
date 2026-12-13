@@ -34,6 +34,14 @@ WINE_DEFAULT_DEBUG_CHANNEL(mountmgr);
 #define IOCTL_MOUNTMGR_QUERY_AUTO_MOUNT CTL_CODE(MOUNTMGRCONTROLTYPE, 13, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #endif
 
+/* Fork-private: resolve a volume name (e.g. \\?\Volume{guid}\) to the
+ * volume's current unix mount point. Used by kernel32
+ * SetVolumeMountPointW so drive-letter mount points resolve to the
+ * live mounted directory instead of an NT junction to a raw device. */
+#ifndef IOCTL_MOUNTMGR_QUERY_UNIX_PATH
+#define IOCTL_MOUNTMGR_QUERY_UNIX_PATH  CTL_CODE(MOUNTMGRCONTROLTYPE, 81, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#endif
+
 #define MIN_ID_LEN     4
 
 struct mount_point
@@ -566,6 +574,26 @@ static NTSTATUS WINAPI mountmgr_ioctl( DEVICE_OBJECT *device, IRP *irp )
         }
         else status = STATUS_BUFFER_TOO_SMALL;
         break;
+    case IOCTL_MOUNTMGR_QUERY_UNIX_PATH:
+    {
+        WCHAR namebuf[512];
+        ULONG inlen = irpsp->Parameters.DeviceIoControl.InputBufferLength;
+        ULONG written = 0;
+
+        irp->IoStatus.Information = 0;
+        if (!inlen || inlen > sizeof(namebuf) - sizeof(WCHAR) || (inlen % sizeof(WCHAR)))
+        {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        memcpy( namebuf, irp->AssociatedIrp.SystemBuffer, inlen );
+        namebuf[inlen / sizeof(WCHAR)] = 0;
+        status = query_unix_path_for_volume_name( namebuf, irp->AssociatedIrp.SystemBuffer,
+                                                  irpsp->Parameters.DeviceIoControl.OutputBufferLength,
+                                                  &written );
+        if (!status) irp->IoStatus.Information = written;
+        break;
+    }
     default:
         FIXME( "ioctl %lx not supported\n", irpsp->Parameters.DeviceIoControl.IoControlCode );
         status = STATUS_NOT_SUPPORTED;
