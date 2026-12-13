@@ -2160,8 +2160,8 @@ static void sanitize_instance_part( WCHAR *dst, size_t len, const char *src )
 static void SETUPDI_AddSynthesizedDevice( struct DeviceInfoSet *set, const GUID *device_class,
         const GUID *iface_class, const WCHAR *instanceid, const WCHAR *desc_str,
         const WCHAR *friendly, const WCHAR *vendor_disp, const WCHAR *hw_id,
-        const WCHAR *service, const WCHAR *loc, const WCHAR *compat_ids, DWORD compat_len,
-        const WCHAR *pdpath, UINT devnum )
+        const WCHAR *service, const WCHAR *loc, const WCHAR *enumerator_name,
+        const WCHAR *compat_ids, DWORD compat_len, const WCHAR *pdpath, UINT devnum )
 {
     struct device *device;
     struct device_iface *iface;
@@ -2188,8 +2188,19 @@ static void SETUPDI_AddSynthesizedDevice( struct DeviceInfoSet *set, const GUID 
         hw_len = (lstrlenW( hw ) + 2) * sizeof(WCHAR);
         RegSetValueExW( device->key, L"HardwareID", 0, REG_MULTI_SZ, (const BYTE *)hw, hw_len );
         if (compat_ids)
+        {
+            DWORD removal_policy = 3; /* CM_REMOVAL_POLICY_EXPECT_SURPRISE_REMOVAL */
+            DWORD capabilities = 0x84; /* CM_DEVCAP_REMOVABLE | CM_DEVCAP_SURPRISE_REMOVAL_OK */
+
             RegSetValueExW( device->key, L"CompatibleIDs", 0, REG_MULTI_SZ,
                             (const BYTE *)compat_ids, compat_len );
+            RegSetValueExW( device->key, L"RemovalPolicy", 0, REG_DWORD,
+                            (const BYTE *)&removal_policy, sizeof(removal_policy) );
+            RegSetValueExW( device->key, L"Capabilities", 0, REG_DWORD,
+                            (const BYTE *)&capabilities, sizeof(capabilities) );
+        }
+        RegSetValueExW( device->key, L"EnumeratorName", 0, REG_SZ, (const BYTE *)enumerator_name,
+                        (lstrlenW( enumerator_name ) + 1) * sizeof(WCHAR) );
         RegSetValueExW( device->key, L"Service", 0, REG_SZ, (const BYTE *)service,
                         (lstrlenW( service ) + 1) * sizeof(WCHAR) );
     }
@@ -2319,29 +2330,29 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
              * reached through the disk interface class). */
             WCHAR parent_instance[256], child_instance[256], hw[128], loc[32];
 
-            swprintf( loc, ARRAY_SIZE(loc), L"Port #%u", i );
+            swprintf( loc, ARRAY_SIZE(loc), L"Port_#%04u.Hub_#%04u", i + 1, 1 );
             swprintf( parent_instance, ARRAY_SIZE(parent_instance),
                       L"USB\\%s\\%s", vidpid_str, serialW );
             swprintf( hw, ARRAY_SIZE(hw), L"USB\\%s", vidpid_str );
             SETUPDI_AddSynthesizedDevice( set, &guid_usb_class, class, parent_instance,
-                                          desc_str, friendly, vendor_disp, hw, L"usbccgp", loc,
+                                          desc_str, friendly, vendor_disp, hw, L"usbccgp", loc, L"USB",
                                           usb_compat_ids, sizeof(usb_compat_ids), pdpath, devnum );
             swprintf( child_instance, ARRAY_SIZE(child_instance),
                       L"USB\\%s&MI_00\\%s", vidpid_str, serialW );
             swprintf( hw, ARRAY_SIZE(hw), L"USB\\%s&MI_00", vidpid_str );
             SETUPDI_AddSynthesizedDevice( set, &guid_diskdrive_class, &guid_disk_interface,
                                           child_instance, desc_str, friendly, vendor_disp, hw,
-                                          L"USBSTOR", loc, usb_compat_ids,
+                                          L"USBSTOR", loc, L"USBSTOR", usb_compat_ids,
                                           sizeof(usb_compat_ids), pdpath, devnum );
         }
         else
         {
             WCHAR loc[32];
 
-            swprintf( loc, ARRAY_SIZE(loc), L"Port #%u", i );
+            swprintf( loc, ARRAY_SIZE(loc), L"Port_#%04u.Hub_#%04u", i + 1, 1 );
             SETUPDI_AddSynthesizedDevice( set, &guid_diskdrive_class, class, instanceid,
                                           desc_str, friendly, vendor_disp, L"SCSI\\Disk",
-                                          L"disk", loc, NULL, 0, pdpath, devnum );
+                                          L"disk", loc, L"SCSI", NULL, 0, pdpath, devnum );
         }
     }
 }
