@@ -2136,6 +2136,12 @@ static const GUID guid_disk_interface =
     {0x53f56307, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}};
 static const GUID guid_diskdrive_class =
     {0x4d36e967, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+static const GUID guid_usb_class =
+    {0x36fc9e60, 0xc465, 0x11cf, {0x80, 0x56, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+static const WCHAR usb_compat_ids[] =
+    L"USB\\Class_08&SubClass_06&Prot_50\0"
+    L"USB\\Class_08&SubClass_06\0"
+    L"USB\\Class_08\0";
 
 static void sanitize_instance_part( WCHAR *dst, size_t len, const char *src )
 {
@@ -2149,6 +2155,61 @@ static void sanitize_instance_part( WCHAR *dst, size_t len, const char *src )
                  ? (WCHAR)(unsigned char)c : L'_';
     }
     dst[i] = 0;
+}
+
+static void SETUPDI_AddSynthesizedDevice( struct DeviceInfoSet *set, const GUID *device_class,
+        const GUID *iface_class, const WCHAR *instanceid, const WCHAR *desc_str,
+        const WCHAR *friendly, const WCHAR *vendor_disp, const WCHAR *hw_id,
+        const WCHAR *service, const WCHAR *loc, const WCHAR *compat_ids, DWORD compat_len,
+        const WCHAR *pdpath, UINT devnum )
+{
+    struct device *device;
+    struct device_iface *iface;
+
+    device = create_device( set, device_class, instanceid, FALSE );
+    if (!device) return;
+
+    if (device->key && device->key != INVALID_HANDLE_VALUE)
+    {
+        WCHAR hw[128];
+        DWORD hw_len;
+
+        RegSetValueExW( device->key, L"DeviceDesc", 0, REG_SZ, (const BYTE *)desc_str,
+                        (lstrlenW( desc_str ) + 1) * sizeof(WCHAR) );
+        RegSetValueExW( device->key, L"FriendlyName", 0, REG_SZ, (const BYTE *)friendly,
+                        (lstrlenW( friendly ) + 1) * sizeof(WCHAR) );
+        if (vendor_disp && vendor_disp[0])
+            RegSetValueExW( device->key, L"Mfg", 0, REG_SZ, (const BYTE *)vendor_disp,
+                            (lstrlenW( vendor_disp ) + 1) * sizeof(WCHAR) );
+        RegSetValueExW( device->key, L"LocationInformation", 0, REG_SZ, (const BYTE *)loc,
+                        (lstrlenW( loc ) + 1) * sizeof(WCHAR) );
+        memset( hw, 0, sizeof(hw) );
+        wcscpy( hw, hw_id );
+        hw_len = (lstrlenW( hw ) + 2) * sizeof(WCHAR);
+        RegSetValueExW( device->key, L"HardwareID", 0, REG_MULTI_SZ, (const BYTE *)hw, hw_len );
+        if (compat_ids)
+            RegSetValueExW( device->key, L"CompatibleIDs", 0, REG_MULTI_SZ,
+                            (const BYTE *)compat_ids, compat_len );
+        RegSetValueExW( device->key, L"Service", 0, REG_SZ, (const BYTE *)service,
+                        (lstrlenW( service ) + 1) * sizeof(WCHAR) );
+    }
+
+    iface = SETUPDI_CreateDeviceInterface( device, iface_class, NULL );
+    if (iface)
+    {
+        WCHAR target[32];
+
+        /* The registry-built interface path (\\?\USB#...#{guid},
+         * returned by CM_Get_Device_Interface_List) needs a DOS
+         * symlink or CreateFile on it fails and callers drop the
+         * device. Point it at the mountmgr disk object; an
+         * earlier enumeration in this wineserver may already
+         * have created the link, so ignore failures. */
+        swprintf( target, ARRAY_SIZE(target), L"\\Device\\Harddisk%u", devnum );
+        DefineDosDeviceW( DDD_RAW_TARGET_PATH, iface->symlink + 4, target );
+        free( iface->symlink );
+        iface->symlink = wcsdup( pdpath );
+    }
 }
 
 static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
@@ -2174,8 +2235,7 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
         DWORD returned = 0;
         HANDLE handle;
         UINT devnum = i;
-        struct device *device;
-        struct device_iface *iface;
+        /* device/iface are created by SETUPDI_AddSynthesizedDevice */
         const char *vendor = NULL, *product = NULL, *serial = NULL;
         WCHAR fallback[32];
 
@@ -2251,58 +2311,37 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
 
         CloseHandle( handle );
 
-        device = create_device( set, &guid_diskdrive_class, instanceid, FALSE );
-        if (!device) continue;
-
-        if (device->key && device->key != INVALID_HANDLE_VALUE)
+        if (usb_only)
         {
-            WCHAR hw[128], loc[32];
-            DWORD hw_len;
+            /* Mirror the Windows PnP shape Rufus expects: a composite
+             * USB parent (found via the USB interface class) with a
+             * storage child (&MI_00, found via CM_Get_Child and
+             * reached through the disk interface class). */
+            WCHAR parent_instance[256], child_instance[256], hw[128], loc[32];
 
-            RegSetValueExW( device->key, L"DeviceDesc", 0, REG_SZ, (const BYTE *)desc_str,
-                            (lstrlenW( desc_str ) + 1) * sizeof(WCHAR) );
-            RegSetValueExW( device->key, L"FriendlyName", 0, REG_SZ, (const BYTE *)friendly,
-                            (lstrlenW( friendly ) + 1) * sizeof(WCHAR) );
-            if (vendor_disp[0])
-                RegSetValueExW( device->key, L"Mfg", 0, REG_SZ, (const BYTE *)vendor_disp,
-                                (lstrlenW( vendor_disp ) + 1) * sizeof(WCHAR) );
             swprintf( loc, ARRAY_SIZE(loc), L"Port #%u", i );
-            RegSetValueExW( device->key, L"LocationInformation", 0, REG_SZ, (const BYTE *)loc,
-                            (lstrlenW( loc ) + 1) * sizeof(WCHAR) );
-            memset( hw, 0, sizeof(hw) );
-            if (usb_only) swprintf( hw, ARRAY_SIZE(hw), L"USB\\%s", vidpid_str );
-            else wcscpy( hw, L"SCSI\\Disk" );
-            hw_len = (lstrlenW( hw ) + 2) * sizeof(WCHAR);
-            RegSetValueExW( device->key, L"HardwareID", 0, REG_MULTI_SZ, (const BYTE *)hw, hw_len );
-            if (usb_only)
-            {
-                static const WCHAR compat_ids[] =
-                    L"USB\\Class_08&SubClass_06&Prot_50\0"
-                    L"USB\\Class_08&SubClass_06\0"
-                    L"USB\\Class_08\0";
-                RegSetValueExW( device->key, L"CompatibleIDs", 0, REG_MULTI_SZ,
-                                (const BYTE *)compat_ids, sizeof(compat_ids) );
-            }
-            RegSetValueExW( device->key, L"Service", 0, REG_SZ,
-                            (const BYTE *)(usb_only ? L"USBSTOR" : L"disk"),
-                            (lstrlenW( usb_only ? L"USBSTOR" : L"disk" ) + 1) * sizeof(WCHAR) );
+            swprintf( parent_instance, ARRAY_SIZE(parent_instance),
+                      L"USB\\%s\\%s", vidpid_str, serialW );
+            swprintf( hw, ARRAY_SIZE(hw), L"USB\\%s", vidpid_str );
+            SETUPDI_AddSynthesizedDevice( set, &guid_usb_class, class, parent_instance,
+                                          desc_str, friendly, vendor_disp, hw, L"usbccgp", loc,
+                                          usb_compat_ids, sizeof(usb_compat_ids), pdpath, devnum );
+            swprintf( child_instance, ARRAY_SIZE(child_instance),
+                      L"USB\\%s&MI_00\\%s", vidpid_str, serialW );
+            swprintf( hw, ARRAY_SIZE(hw), L"USB\\%s&MI_00", vidpid_str );
+            SETUPDI_AddSynthesizedDevice( set, &guid_diskdrive_class, &guid_disk_interface,
+                                          child_instance, desc_str, friendly, vendor_disp, hw,
+                                          L"USBSTOR", loc, usb_compat_ids,
+                                          sizeof(usb_compat_ids), pdpath, devnum );
         }
-
-        iface = SETUPDI_CreateDeviceInterface( device, class, NULL );
-        if (iface)
+        else
         {
-            WCHAR target[32];
+            WCHAR loc[32];
 
-            /* The registry-built interface path (\\?\USB#...#{guid},
-             * returned by CM_Get_Device_Interface_List) needs a DOS
-             * symlink or CreateFile on it fails and callers drop the
-             * device. Point it at the mountmgr disk object; an
-             * earlier enumeration in this wineserver may already
-             * have created the link, so ignore failures. */
-            swprintf( target, ARRAY_SIZE(target), L"\\Device\\Harddisk%u", devnum );
-            DefineDosDeviceW( DDD_RAW_TARGET_PATH, iface->symlink + 4, target );
-            free( iface->symlink );
-            iface->symlink = wcsdup( pdpath );
+            swprintf( loc, ARRAY_SIZE(loc), L"Port #%u", i );
+            SETUPDI_AddSynthesizedDevice( set, &guid_diskdrive_class, class, instanceid,
+                                          desc_str, friendly, vendor_disp, L"SCSI\\Disk",
+                                          L"disk", loc, NULL, 0, pdpath, devnum );
         }
     }
 }
