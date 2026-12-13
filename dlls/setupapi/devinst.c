@@ -21,6 +21,7 @@
 #include <assert.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdlib.h>
 
 #include "windef.h"
@@ -2165,6 +2166,8 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
     {
         WCHAR pdpath[32], instanceid[256], vendorW[64], productW[64], serialW[64];
         WCHAR vendor_disp[64], product_disp[64], desc_str[96], friendly[128];
+        WCHAR vidpid_str[24];
+        unsigned short usb_vid = 0, usb_pid = 0;
         BYTE buf[1024];
         STORAGE_PROPERTY_QUERY query;
         STORAGE_DEVICE_DESCRIPTOR *desc;
@@ -2204,6 +2207,12 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
                                  &num, sizeof(num), &ret2, NULL ))
                 devnum = num.DeviceNumber;
         }
+        {
+            ULONG vidpid = *(ULONG *)((BYTE *)desc +
+                                       offsetof( STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties ));
+            usb_vid = LOWORD(vidpid);
+            usb_pid = HIWORD(vidpid);
+        }
         if (desc->VendorIdOffset && desc->VendorIdOffset < returned)
             vendor = (const char *)desc + desc->VendorIdOffset;
         if (desc->ProductIdOffset && desc->ProductIdOffset < returned)
@@ -2220,8 +2229,12 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
         swprintf( fallback, ARRAY_SIZE(fallback), L"PhysicalDrive%u", i );
         if (!serialW[0]) wcscpy( serialW, fallback );
 
+        if (usb_vid || usb_pid)
+            swprintf( vidpid_str, ARRAY_SIZE(vidpid_str), L"VID_%04X&PID_%04X", usb_vid, usb_pid );
+        else
+            wcscpy( vidpid_str, L"VID_0000&PID_0000" );
         if (usb_only)
-            swprintf( instanceid, ARRAY_SIZE(instanceid), L"USB\\VID_0000&PID_0000\\%s", serialW );
+            swprintf( instanceid, ARRAY_SIZE(instanceid), L"USB\\%s\\%s", vidpid_str, serialW );
         else
             swprintf( instanceid, ARRAY_SIZE(instanceid), L"SCSI\\Disk&Ven_%s&Prod_%s\\%s",
                       vendorW[0] ? vendorW : L"ATA",
@@ -2257,7 +2270,7 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
             RegSetValueExW( device->key, L"LocationInformation", 0, REG_SZ, (const BYTE *)loc,
                             (lstrlenW( loc ) + 1) * sizeof(WCHAR) );
             memset( hw, 0, sizeof(hw) );
-            if (usb_only) wcscpy( hw, L"USB\\VID_0000&PID_0000" );
+            if (usb_only) swprintf( hw, ARRAY_SIZE(hw), L"USB\\%s", vidpid_str );
             else wcscpy( hw, L"SCSI\\Disk" );
             hw_len = (lstrlenW( hw ) + 2) * sizeof(WCHAR);
             RegSetValueExW( device->key, L"HardwareID", 0, REG_MULTI_SZ, (const BYTE *)hw, hw_len );

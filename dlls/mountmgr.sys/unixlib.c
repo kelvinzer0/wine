@@ -915,6 +915,8 @@ static NTSTATUS disk_read( void *args )
     params->removable = (unsigned int)-1;
     params->usb_vendor[0] = 0;
     params->usb_product[0] = 0;
+    params->usb_vid = 0;
+    params->usb_pid = 0;
     if (!params->unix_device) return STATUS_INVALID_PARAMETER;
     if (params->size && !buf) return STATUS_INVALID_PARAMETER;
 
@@ -971,12 +973,17 @@ static NTSTATUS disk_read( void *args )
                     n = snprintf( vidpath, sizeof(vidpath), "%s/idVendor", resolved );
                     if (n > 0 && n < (int)sizeof(vidpath) && access( vidpath, F_OK ) == 0)
                     {
-                        char mpath[560], ppath[560];
+                        char mpath[560], ppath[560], tmp[16];
 
                         snprintf( mpath, sizeof(mpath), "%s/manufacturer", resolved );
                         snprintf( ppath, sizeof(ppath), "%s/product", resolved );
                         read_sysfs_text( mpath, params->usb_vendor, sizeof(params->usb_vendor) );
                         read_sysfs_text( ppath, params->usb_product, sizeof(params->usb_product) );
+                        read_sysfs_text( vidpath, tmp, sizeof(tmp) );
+                        params->usb_vid = (unsigned short)strtoul( tmp, NULL, 16 );
+                        snprintf( ppath, sizeof(ppath), "%s/idProduct", resolved );
+                        read_sysfs_text( ppath, tmp, sizeof(tmp) );
+                        params->usb_pid = (unsigned short)strtoul( tmp, NULL, 16 );
                         break;
                     }
                     if (!slash || slash == resolved) break;

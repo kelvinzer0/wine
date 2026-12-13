@@ -22,6 +22,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -1584,6 +1585,7 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
         STORAGE_BUS_TYPE bus_type = BusTypeScsi;
         BOOL removable = FALSE;
         char vendor[64] = "", product[64] = "";
+        unsigned short usb_vid = 0, usb_pid = 0;
         char *unixdev = get_whole_disk_unix_device( device );
         DWORD len = sizeof(*descriptor);
 
@@ -1604,6 +1606,8 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
                 else if (bus_type == BusTypeUsb) removable = TRUE;
                 strcpy( vendor, params.usb_vendor );
                 strcpy( product, params.usb_product );
+                usb_vid = params.usb_vid;
+                usb_pid = params.usb_pid;
             }
             free( unixdev );
         }
@@ -1656,6 +1660,13 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
                 descriptor->SerialNumberOffset = offset;
                 strcpy( (char *)descriptor + offset, device->disk_serial );
             }
+            /* Private channel to our setupapi synthesis: pack the real
+             * USB VID/PID into the descriptor tail padding (unused when
+             * RawPropertiesLength is 0) so instance IDs can carry the
+             * actual IDs instead of placeholders. */
+            if (usb_vid || usb_pid)
+                *(ULONG *)((BYTE *)descriptor + offsetof( STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties )) =
+                    usb_vid | ((ULONG)usb_pid << 16);
             irp->IoStatus.Information = len;
             status = STATUS_SUCCESS;
         }

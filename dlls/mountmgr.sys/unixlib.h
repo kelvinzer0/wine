@@ -165,6 +165,8 @@ struct disk_read_params
     unsigned int removable; /* out: 1/0 from sysfs, (unsigned)-1 if unknown */
     char usb_vendor[64];    /* out: USB manufacturer string, or "" */
     char usb_product[64];   /* out: USB product string, or "" */
+    unsigned short usb_vid; /* out: USB vendor id from sysfs, or 0 */
+    unsigned short usb_pid; /* out: USB product id from sysfs, or 0 */
 };
 
 struct dismount_params
