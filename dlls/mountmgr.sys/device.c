@@ -2978,8 +2978,8 @@ static NTSTATUS WINAPI disk_create( DEVICE_OBJECT *device, IRP *irp )
         stack->FileObject->FileName.Length && dev->unix_device &&
         !strncmp( dev->unix_device, "/dev/", 5 ))
     {
-        TRACE( "refusing relative open %s on block device %s\n",
-               debugstr_us( &stack->FileObject->FileName ), dev->unix_device );
+        TRACE( "refusing relative open (namelen %u) on block device %s\n",
+               stack->FileObject->FileName.Length, dev->unix_device );
         status = STATUS_NOT_SUPPORTED;
     }
     else if (dev->type == DEVICE_CDROM || dev->type == DEVICE_DVD)
