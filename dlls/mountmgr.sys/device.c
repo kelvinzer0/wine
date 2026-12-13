@@ -2742,6 +2742,106 @@ static NTSTATUS get_volume_extent( struct disk_device *dev, DWORD *disk_number_o
     return STATUS_SUCCESS;
 }
 
+/* Synchronously (re)create mountmgr volumes for the partitions
+ * currently in a disk's partition table. This is what Windows
+ * does for IOCTL_DISK_UPDATE_PROPERTIES (which Rufus issues via
+ * RefreshDriveLayout after CREATE_DISK/SET_DRIVE_LAYOUT): the
+ * volume list must reflect the new table before the ioctl
+ * returns, not whenever udisks events happen to arrive. Existing
+ * volumes keep their GUID identity; missing ones are created
+ * with a stable GUID (GPT PartitionId, or a deterministic hash
+ * of disk+offset for MBR). Caller holds device_section (via
+ * disk_ioctl); add_volume re-enters it recursively. */
+static void rescan_disk_volumes( struct disk_device *dev )
+{
+    char *whole = get_whole_disk_unix_device( dev );
+    unsigned char *layout;
+    unsigned int layout_len = 0;
+    DWORD style, count, i;
+
+    if (!whole) return;
+    layout = malloc( 48 + 128 * 144 );
+    if (!layout) { free( whole ); return; }
+    if (get_drive_layout_ex( dev, layout, 48 + 128 * 144, &layout_len ) || layout_len < 48)
+    {
+        free( layout );
+        free( whole );
+        return;
+    }
+    style = *(DWORD *)(layout + 0);
+    count = *(DWORD *)(layout + 4);
+
+    for (i = 0; i < count && i < 128; i++)
+    {
+        unsigned char *e = layout + 48 + (size_t)i * 144;
+        ULONGLONG len = *(ULONGLONG *)(e + 16);
+        char part_path[256], udi[512];
+        struct get_mount_point_params mpparams;
+        struct volume *vol;
+        GUID guid;
+        const char *mount_point;
+        char *mnt_copy = NULL;
+        BOOL exists = FALSE;
+
+        if (!len) continue;
+        if (strstr( whole, "nvme" ) || strstr( whole, "mmcblk" ))
+            snprintf( part_path, sizeof(part_path), "%sp%u", whole, i + 1 );
+        else
+            snprintf( part_path, sizeof(part_path), "%s%u", whole, i + 1 );
+
+        LIST_FOR_EACH_ENTRY( vol, &volumes_list, struct volume, entry )
+        {
+            if (vol->device && vol->device->unix_device &&
+                !strcmp( vol->device->unix_device, part_path ))
+            {
+                refresh_volume_mount( vol );
+                exists = TRUE;
+                break;
+            }
+        }
+        if (exists) continue;
+
+        memset( &mpparams, 0, sizeof(mpparams) );
+        mpparams.unix_device = part_path;
+        mount_point = part_path;
+        if (!MOUNTMGR_CALL( get_mount_point, &mpparams ) && mpparams.mount_point[0])
+        {
+            mnt_copy = strdup( mpparams.mount_point );
+            mount_point = mnt_copy;
+        }
+
+        if (style == 1) /* GPT: PartitionId GUID */
+            memcpy( &guid, e + 48, sizeof(guid) );
+        else /* MBR: deterministic GUID from disk path + offset + index */
+        {
+            ULONGLONG off = *(ULONGLONG *)(e + 8);
+            unsigned long hash = 2166136261u;
+            const char *p;
+
+            for (p = whole; *p; p++) { hash ^= (unsigned char)*p; hash *= 16777619u; }
+            hash ^= (unsigned long)(off & 0xffffffff) + (unsigned long)(off >> 32) * 31u + i;
+            hash *= 16777619u;
+            memset( &guid, 0, sizeof(guid) );
+            guid.Data1 = hash;
+            guid.Data2 = (WORD)(hash >> 16) ^ (WORD)(i + 1);
+            guid.Data3 = (WORD)(hash >> 8) ^ 0x4000;
+            guid.Data4[0] = 0x80;
+            guid.Data4[1] = (BYTE)(hash >> 24);
+            guid.Data4[2] = (BYTE)i;
+            if (!guid.Data1 && !guid.Data2 && !guid.Data3) guid.Data1 = 1;
+        }
+
+        snprintf( udi, sizeof(udi), "/org/freedesktop/UDisks2/block_devices/%s",
+                  strrchr( part_path, '/' ) ? strrchr( part_path, '/' ) + 1 : part_path );
+        TRACE( "rescan: creating volume %s (guid %s) mount %s\n",
+               part_path, debugstr_guid( &guid ), mount_point );
+        add_volume( udi, part_path, mount_point, DEVICE_HARDDISK_VOL, &guid, "", NULL, NULL );
+        free( mnt_copy );
+    }
+    free( layout );
+    free( whole );
+}
+
 static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
 {
     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation( irp );
@@ -2891,6 +2991,12 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
         break;
     }
     case IOCTL_DISK_UPDATE_PROPERTIES:
+        /* Windows re-reads the partition table synchronously here
+         * and creates/removes volume devices to match before
+         * returning. Do the create/refresh half (stale volumes are
+         * cleaned up by the udisks remove path); this is what
+         * Rufus RefreshDriveLayout relies on after repartitioning. */
+        rescan_disk_volumes( dev );
         irp->IoStatus.Information = 0;
         status = STATUS_SUCCESS;
         break;
