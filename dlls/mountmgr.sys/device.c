@@ -2157,7 +2157,7 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
         unsigned int info_len = 0;
 
         status = get_drive_layout_ex( dev, irp->AssociatedIrp.SystemBuffer,
-                                      irp->Parameters.DeviceIoControl.OutputBufferLength,
+                                      irpsp->Parameters.DeviceIoControl.OutputBufferLength,
                                       &info_len );
         irp->IoStatus.Information = (status == STATUS_SUCCESS) ? info_len : 0;
         break;
