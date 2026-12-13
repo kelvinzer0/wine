@@ -33,6 +33,9 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <string.h>
+#ifdef HAVE_SCSI_SG_H
+#include <scsi/sg.h>
+#endif
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -5865,6 +5868,56 @@ static NTSTATUS ioctl_ata_pass_through_direct( HANDLE handle, HANDLE event,
     return status;
 }
 
+#ifndef IOCTL_CDROM_READ_TOC
+#define IOCTL_CDROM_READ_TOC 0x24000
+#endif
+
+/* Synchronous IOCTL_CDROM_READ_TOC support for plain file handles backed
+ * by a unix device (e.g. /dev/sr0 opened through a dosdevices path).
+ * Returns STATUS_NOT_IMPLEMENTED to fall through to the server path when
+ * the handle has no usable unix fd (mountmgr device handles). */
+static NTSTATUS cdrom_read_toc_sync( HANDLE handle, IO_STATUS_BLOCK *io, void *out_buffer, UINT out_size )
+{
+#ifdef HAVE_SCSI_SG_H
+    unsigned char sense[18];
+    unsigned char cdb[10];
+    sg_io_hdr_t hdr;
+    NTSTATUS status;
+    int fd, needs_close;
+
+    if (out_size < 4) return STATUS_BUFFER_TOO_SMALL;
+    if ((status = server_get_unix_fd( handle, FILE_READ_DATA, &fd, &needs_close, NULL, NULL )))
+        return STATUS_NOT_IMPLEMENTED;
+
+    memset( cdb, 0, sizeof(cdb) );
+    cdb[0] = 0x43; /* READ TOC/PMA/ATIP */
+    cdb[7] = (out_size >> 8) & 0xFF;
+    cdb[8] = out_size & 0xFF;
+    memset( &hdr, 0, sizeof(hdr) );
+    memset( sense, 0, sizeof(sense) );
+    hdr.interface_id = 'S';
+    hdr.dxfer_direction = SG_DXFER_FROM_DEV;
+    hdr.cmd_len = sizeof(cdb);
+    hdr.cmdp = cdb;
+    hdr.mx_sb_len = sizeof(sense);
+    hdr.sbp = sense;
+    hdr.timeout = 10000;
+    hdr.dxfer_len = out_size;
+    hdr.dxferp = out_buffer;
+    if (ioctl( fd, SG_IO, &hdr ) < 0 || hdr.status != 0)
+        status = STATUS_INVALID_DEVICE_REQUEST;
+    else
+    {
+        set_sync_iosb( io, STATUS_SUCCESS, hdr.resid <= out_size ? out_size - hdr.resid : 0, 0 );
+        status = STATUS_SUCCESS;
+    }
+    if (needs_close) close( fd );
+    return status;
+#else
+    return STATUS_NOT_IMPLEMENTED;
+#endif
+}
+
 /* do an ioctl call through the server */
 static NTSTATUS server_ioctl_file( HANDLE handle, HANDLE event,
                                    PIO_APC_ROUTINE apc, PVOID apc_context,
@@ -5882,6 +5935,12 @@ static NTSTATUS server_ioctl_file( HANDLE handle, HANDLE event,
 
     if (code == IOCTL_ATA_PASS_THROUGH_DIRECT)
         return ioctl_ata_pass_through_direct( handle, event, apc, apc_context, io, in_buffer, in_size, out_buffer, out_size );
+
+    if (code == IOCTL_CDROM_READ_TOC && !event && !apc)
+    {
+        NTSTATUS toc_status = cdrom_read_toc_sync( handle, io, out_buffer, out_size );
+        if (toc_status != STATUS_NOT_IMPLEMENTED) return toc_status;
+    }
 
     if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
         return STATUS_NO_MEMORY;
@@ -5902,6 +5961,21 @@ static NTSTATUS server_ioctl_file( HANDLE handle, HANDLE event,
             set_sync_iosb( io, status, wine_server_reply_size( reply ), options );
     }
     SERVER_END_REQ;
+
+    if (status == STATUS_NOT_SUPPORTED && code == 0x504000 /* IOCTL_CONDRV_GET_MODE */ &&
+        out_buffer && out_size >= sizeof(ULONG))
+    {
+        /* Fallback for handles the server does not recognise as consoles
+         * (e.g. probing before a console exists): report the default
+         * output mode instead of failing the query. */
+        static const ULONG default_mode = 0x0003; /* ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT */
+
+        memcpy( out_buffer, &default_mode, sizeof(default_mode) );
+        set_sync_iosb( io, STATUS_SUCCESS, sizeof(ULONG), options );
+        if (status != STATUS_PENDING) free( async );
+        if (wait_handle) wait_async( wait_handle, (options & FILE_SYNCHRONOUS_IO_ALERT) );
+        return STATUS_SUCCESS;
+    }
 
     if (status == STATUS_NOT_SUPPORTED)
         WARN("Unsupported ioctl %x (device=%x access=%x func=%x method=%x)\n",
