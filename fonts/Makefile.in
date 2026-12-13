@@ -12,3 +12,14 @@ SOURCES = \
 	tahomabd.sfd \
 	webdings.sfd \
 	wingding.sfd
+
+# Prebuilt Windows fonts injected for application compatibility
+# (Segoe UI family, extracted from Windows 10 installation media).
+DATAFILES = \
+	segoeui.ttf \
+	segoeuib.ttf \
+	segoeuii.ttf \
+	segoeuil.ttf \
+	segoeuisl.ttf \
+	segoeuiz.ttf \
+	seguisb.ttf
