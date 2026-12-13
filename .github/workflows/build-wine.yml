@@ -28,6 +28,7 @@ jobs:
             libasound2-dev libpulse-dev libdbus-1-dev libudev-dev \
             libxml2-dev libgnutls28-dev libcups2-dev libpcsclite-dev \
             libxslt1-dev libldap2-dev libvulkan-dev libcap-dev \
+            libusb-1.0-0-dev \
             libtiff-dev libjpeg-turbo8-dev ocl-icd-opencl-dev \
             libxkbcommon-dev libwayland-dev wayland-protocols \
             libzstd-dev libmpg123-dev libsdl2-dev spirv-tools spirv-headers \
@@ -38,7 +39,7 @@ jobs:
             libpulse-dev:i386 libdbus-1-dev:i386 libudev-dev:i386 \
             libxml2-dev:i386 libgnutls28-dev:i386 libcups2-dev:i386 \
             libpcsclite-dev:i386 libxslt1-dev:i386 libldap2-dev:i386 \
-            libvulkan-dev:i386 libcap-dev:i386 libtiff-dev:i386 \
+            libvulkan-dev:i386 libcap-dev:i386 libusb-1.0-0-dev:i386 libtiff-dev:i386 \
             libjpeg-turbo8-dev:i386 ocl-icd-opencl-dev:i386 \
             libxkbcommon-dev:i386 libwayland-dev:i386 libzstd-dev:i386 \
             libmpg123-dev:i386 libsdl2-dev:i386 \

@@ -1895,17 +1895,37 @@ NTSTATUS WINAPI IoGetDeviceInterfaces( const GUID *InterfaceClassGuid,
  */
 NTSTATUS  WINAPI IoGetDeviceObjectPointer( UNICODE_STRING *name, ACCESS_MASK access, PFILE_OBJECT *file, PDEVICE_OBJECT *device )
 {
-    static DEVICE_OBJECT stub_device;
-    static DRIVER_OBJECT stub_driver;
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    FILE_OBJECT *file_obj;
+    HANDLE handle;
+    NTSTATUS status;
 
-    FIXME( "stub: %s %lx %p %p\n", debugstr_us(name), access, file, device );
+    TRACE( "%s %lx %p %p\n", debugstr_us(name), access, file, device );
 
-    stub_device.StackSize = 0x80; /* minimum value to appease SecuROM 5.x */
-    stub_device.DriverObject = &stub_driver;
+    InitializeObjectAttributes( &attr, name, OBJ_CASE_INSENSITIVE, NULL, NULL );
+    status = NtOpenFile( &handle, access, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0 );
+    if (status) return status;
 
-    *file  = NULL;
-    *device = &stub_device;
+    status = ObReferenceObjectByHandle( handle, access, IoFileObjectType, KernelMode,
+                                        (void **)&file_obj, NULL );
+    if (status)
+    {
+        NtClose( handle );
+        return status;
+    }
+    if (!file_obj->DeviceObject)
+    {
+        ObDereferenceObject( file_obj );
+        NtClose( handle );
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
 
+    /* The server handle is intentionally kept open for the lifetime
+     * of the returned file object; callers drop the object with
+     * ObDereferenceObject when done. */
+    *file = file_obj;
+    *device = file_obj->DeviceObject;
     return STATUS_SUCCESS;
 }
 
