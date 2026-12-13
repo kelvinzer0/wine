@@ -919,6 +919,8 @@ static NTSTATUS disk_read( void *args )
     params->usb_pid = 0;
     if (!params->unix_device) return STATUS_INVALID_PARAMETER;
     if (params->size && !buf) return STATUS_INVALID_PARAMETER;
+    TRACE( "disk_read %s offset %llu size %u\n", params->unix_device,
+           (unsigned long long)params->offset, params->size );
 
     /* sysfs transport/removable for block devices (helps callers report
      * the real bus type, e.g. USB sticks, instead of a generic SCSI). */
@@ -1002,6 +1004,9 @@ static NTSTATUS disk_read( void *args )
         }
     }
 
+    TRACE( "transport %s removable %u vid %04x pid %04x vendor %s product %s\n",
+           params->transport, params->removable, params->usb_vid, params->usb_pid,
+           params->usb_vendor, params->usb_product );
     fd = open( params->unix_device, O_RDONLY );
     if (fd < 0) return errno_to_status( errno );
 

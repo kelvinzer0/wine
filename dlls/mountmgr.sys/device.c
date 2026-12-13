@@ -1611,6 +1611,8 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
             }
             free( unixdev );
         }
+        TRACE( "storage descriptor: bus %d removable %d vendor %s product %s vid %04x pid %04x\n",
+               bus_type, removable, vendor, product, usb_vid, usb_pid );
         if (vendor[0]) len += strlen( vendor ) + 1;
         if (product[0]) len += strlen( product ) + 1;
         if (device->disk_serial) len += strlen( device->disk_serial ) + 1;
@@ -1929,7 +1931,28 @@ static char *get_whole_disk_unix_device( struct disk_device *dev )
     struct volume *vol;
     char *derived;
 
-    if (dev->unix_device) return strdup( dev->unix_device );
+    if (dev->unix_device)
+    {
+        char *derived = strdup( dev->unix_device );
+        char *end = derived + strlen( derived );
+
+        /* unix_device may be a partition path (e.g. /dev/sdc1) when this
+         * device was created for a volume; strip to the whole disk. */
+        if (strstr( derived, "nvme" ) || strstr( derived, "mmcblk" ))
+        {
+            char *p = end;
+            while (p > derived && isdigit( (unsigned char)p[-1] )) p--;
+            if (p > derived && p[-1] == 'p') *--p = 0;
+        }
+        else if (!strncmp( derived, "/dev/sd", 7 ))
+        {
+            while (end > derived && isdigit( (unsigned char)end[-1] )) *--end = 0;
+        }
+        TRACE( "whole disk for devnum %u: %s (unix_device %s)\n",
+               dev->devnum.DeviceNumber, derived, dev->unix_device );
+        return derived;
+    }
+    TRACE( "no unix_device for devnum %u, deriving from volumes\n", dev->devnum.DeviceNumber );
 
     LIST_FOR_EACH_ENTRY( vol, &volumes_list, struct volume, entry )
     {
@@ -1952,8 +1975,10 @@ static char *get_whole_disk_unix_device( struct disk_device *dev )
         {
             while (end > derived && isdigit( (unsigned char)end[-1] )) *--end = 0;
         }
+        TRACE( "derived whole disk for devnum %u: %s\n", dev->devnum.DeviceNumber, derived );
         return derived;
     }
+    TRACE( "derivation failed for devnum %u\n", dev->devnum.DeviceNumber );
     return NULL;
 }
 
