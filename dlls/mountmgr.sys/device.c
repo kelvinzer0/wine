@@ -2755,9 +2755,11 @@ static NTSTATUS WINAPI disk_write( DEVICE_OBJECT *device, IRP *irp )
         {
             struct disk_write_params params = { unixdev,
                 (ULONGLONG)stack->Parameters.Write.ByteOffset.QuadPart,
-                irp->AssociatedIrp.SystemBuffer, stack->Parameters.Write.Length, 0 };
+                irp->AssociatedIrp.SystemBuffer ? irp->AssociatedIrp.SystemBuffer : irp->UserBuffer,
+                stack->Parameters.Write.Length, 0 };
 
             status = MOUNTMGR_CALL( disk_write, &params );
+            TRACE( "write done status %lx ret %u\n", status, params.ret_size );
             if (!status) stack->FileObject->CurrentByteOffset.QuadPart += params.ret_size;
             irp->IoStatus.Information = params.ret_size;
             free( unixdev );

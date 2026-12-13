@@ -1046,9 +1046,10 @@ static NTSTATUS disk_write( void *args )
     int fd;
 
     params->ret_size = 0;
+    TRACE( "disk_write %s offset %llu size %u buf %p\n",
+           params->unix_device ? params->unix_device : "(null)",
+           (unsigned long long)params->offset, params->size, buf );
     if (!params->unix_device || (params->size && !buf)) return STATUS_INVALID_PARAMETER;
-    TRACE( "disk_write %s offset %llu size %u\n", params->unix_device,
-           (unsigned long long)params->offset, params->size );
     fd = open( params->unix_device, O_RDWR );
     if (fd < 0) return errno_to_status( errno );
     while (done < params->size)
