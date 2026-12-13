@@ -1481,6 +1481,10 @@ static void refresh_volume_mount( struct volume *volume )
            volume->unix_mount ? volume->unix_mount : "(null)", params.mount_point );
     free( volume->unix_mount );
     volume->unix_mount = strdup( params.mount_point );
+    /* Mount point changed (e.g. freshly formatted filesystem):
+     * re-read cached label/serial for the new mount. */
+    get_filesystem_label( volume );
+    get_filesystem_serial( volume );
 
     LIST_FOR_EACH_ENTRY( drive, &drives_list, struct dos_drive, entry )
     {
@@ -1500,6 +1504,38 @@ static void refresh_volume_mount( struct volume *volume )
     }
 }
 
+/* Find a volume by a name containing Volume{guid}. Caller must
+ * hold device_section; returns a grabbed reference or NULL. */
+static struct volume *find_volume_by_guid_name( const WCHAR *name )
+{
+    struct volume *vol;
+    const WCHAR *guid_part = wcsstr( name, L"Volume{" );
+    const WCHAR *end;
+    WCHAR segment[64];
+    size_t len;
+
+    if (!guid_part) return NULL;
+    end = wcschr( guid_part, '}' );
+    if (!end) return NULL;
+    len = (size_t)(end - guid_part) + 1;
+    if (len >= ARRAY_SIZE(segment)) return NULL;
+    memcpy( segment, guid_part, len * sizeof(WCHAR) );
+    segment[len] = 0;
+
+    LIST_FOR_EACH_ENTRY( vol, &volumes_list, struct volume, entry )
+    {
+        WCHAR volname[64];
+
+        swprintf( volname, ARRAY_SIZE(volname),
+                  L"Volume{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+                  (unsigned int)vol->guid.Data1, vol->guid.Data2, vol->guid.Data3,
+                  vol->guid.Data4[0], vol->guid.Data4[1], vol->guid.Data4[2], vol->guid.Data4[3],
+                  vol->guid.Data4[4], vol->guid.Data4[5], vol->guid.Data4[6], vol->guid.Data4[7] );
+        if (!lstrcmpiW( segment, volname )) return grab_volume( vol );
+    }
+    return NULL;
+}
+
 /* Resolve a volume name containing Volume{guid} to the volume's
  * current unix mount point (after refreshing it from the host
  * mount table). Fork-private ioctl handler helper. */
@@ -1507,51 +1543,104 @@ NTSTATUS query_unix_path_for_volume_name( const WCHAR *name, WCHAR *out, ULONG o
                                           ULONG *written )
 {
     struct volume *vol;
-    const WCHAR *guid_part;
     NTSTATUS status = STATUS_NOT_FOUND;
 
     *written = 0;
-    guid_part = wcsstr( name, L"Volume{" );
-    if (!guid_part) return STATUS_INVALID_PARAMETER;
-
     EnterCriticalSection( &device_section );
-    LIST_FOR_EACH_ENTRY( vol, &volumes_list, struct volume, entry )
+    vol = find_volume_by_guid_name( name );
+    if (vol)
     {
-        WCHAR volname[64], segment[64];
-        const WCHAR *end;
-        size_t len;
-
-        swprintf( volname, ARRAY_SIZE(volname),
-                  L"Volume{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-                  (unsigned int)vol->guid.Data1, vol->guid.Data2, vol->guid.Data3,
-                  vol->guid.Data4[0], vol->guid.Data4[1], vol->guid.Data4[2], vol->guid.Data4[3],
-                  vol->guid.Data4[4], vol->guid.Data4[5], vol->guid.Data4[6], vol->guid.Data4[7] );
-        end = wcschr( guid_part, '}' );
-        if (!end) continue;
-        len = (size_t)(end - guid_part) + 1;
-        if (len >= ARRAY_SIZE(segment)) continue;
-        memcpy( segment, guid_part, len * sizeof(WCHAR) );
-        segment[len] = 0;
-        if (lstrcmpiW( segment, volname )) continue;
-
         refresh_volume_mount( vol );
-        if (!vol->unix_mount) break;
-        len = strlen( vol->unix_mount );
-        if ((len + 1) * sizeof(WCHAR) > outsize)
-        {
-            status = STATUS_BUFFER_TOO_SMALL;
-            break;
-        }
+        if (vol->unix_mount)
         {
             ULONG wr = 0;
 
-            RtlMultiByteToUnicodeN( out, outsize, &wr, vol->unix_mount,
-                                    (ULONG)strlen( vol->unix_mount ) + 1 );
-            *written = wr;
+            if ((strlen( vol->unix_mount ) + 1) * sizeof(WCHAR) > outsize)
+                status = STATUS_BUFFER_TOO_SMALL;
+            else
+            {
+                RtlMultiByteToUnicodeN( out, outsize, &wr, vol->unix_mount,
+                                        (ULONG)strlen( vol->unix_mount ) + 1 );
+                *written = wr;
+                status = STATUS_SUCCESS;
+            }
         }
-        status = STATUS_SUCCESS;
-        break;
+        release_volume( vol );
     }
+    LeaveCriticalSection( &device_section );
+    return status;
+}
+
+/* Mount an existing GUID volume at a drive letter, mirroring
+ * add_dos_device's tail but reusing the volume (no duplicate
+ * device creation). Fork-private ioctl handler helper. */
+NTSTATUS mount_guid_volume_at_letter( const WCHAR *name, WCHAR letter_ch )
+{
+    struct volume *volume;
+    struct dos_drive *drive;
+    NTSTATUS status = STATUS_NOT_FOUND;
+    int letter = towlower( letter_ch ) - 'a';
+    char *udev = NULL, *mnt = NULL, *serial = NULL;
+
+    if (!name || letter < 0 || letter >= 26) return STATUS_INVALID_PARAMETER;
+
+    EnterCriticalSection( &device_section );
+    volume = find_volume_by_guid_name( name );
+    if (!volume) goto done;
+
+    refresh_volume_mount( volume );
+    /* Only mount when the volume currently resolves to a mounted
+     * directory; a raw block device path cannot serve file I/O. */
+    if (!volume->unix_mount || !strncmp( volume->unix_mount, "/dev/", 5 )) goto done;
+
+    /* Remove any existing drive at this letter bound to another volume. */
+    LIST_FOR_EACH_ENTRY( drive, &drives_list, struct dos_drive, entry )
+    {
+        if (drive->drive == letter && drive->volume != volume)
+        {
+            delete_dos_device( drive );
+            break;
+        }
+    }
+
+    drive = NULL;
+    LIST_FOR_EACH_ENTRY( drive, &drives_list, struct dos_drive, entry )
+    {
+        if (drive->drive == letter) break;
+    }
+    if (&drive->entry != &drives_list)
+    {
+        if (drive->volume != volume) goto done; /* unreachable safety */
+    }
+    else if ((status = create_dos_device( volume, NULL, letter,
+                                          volume->device->type, &drive )))
+        goto done;
+
+    {
+        char dosdev[4];
+        struct set_dosdev_symlink_params symparams;
+
+        dosdev[0] = 'a' + letter;
+        dosdev[1] = ':';
+        dosdev[2] = 0;
+        symparams.dev = dosdev;
+        symparams.dest = volume->unix_mount;
+        MOUNTMGR_CALL( set_dosdev_symlink, &symparams );
+    }
+
+    /* set_volume_info frees and re-strdups the device strings, so
+     * pass copies rather than the device-owned pointers. */
+    udev = volume->device->unix_device ? strdup( volume->device->unix_device ) : NULL;
+    serial = volume->device->disk_serial ? strdup( volume->device->disk_serial ) : NULL;
+    mnt = strdup( volume->unix_mount );
+    status = set_volume_info( volume, drive, udev, mnt, volume->device->type,
+                              &volume->guid, volume->label, serial );
+    free( udev );
+    free( serial );
+    free( mnt );
+
+done:
+    if (volume) release_volume( volume );
     LeaveCriticalSection( &device_section );
     return status;
 }

@@ -330,9 +330,17 @@ BOOL WINAPI SetVolumeMountPointA( const char *link, const char *target )
     return ret;
 }
 
-/* Fork-private mountmgr ioctl (see dlls/mountmgr.sys). */
+/* Fork-private mountmgr ioctls (see dlls/mountmgr.sys). */
 #define IOCTL_MOUNTMGR_QUERY_UNIX_PATH \
     CTL_CODE( (ULONG)'m', 81, METHOD_BUFFERED, FILE_ANY_ACCESS )
+#define IOCTL_MOUNTMGR_MOUNT_AT_LETTER \
+    CTL_CODE( (ULONG)'m', 82, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS )
+
+struct mountmgr_mount_at_letter_params
+{
+    WCHAR letter;
+    WCHAR volume[64];
+};
 
 /* For a drive-letter link to a GUID volume, resolve the volume's
  * live unix mount point and define the dos device directly to it.
@@ -342,7 +350,7 @@ BOOL WINAPI SetVolumeMountPointA( const char *link, const char *target )
  * directory works like on Windows. Returns TRUE if handled. */
 static BOOL try_set_mount_point_via_unix_path( const WCHAR *link, const WCHAR *target )
 {
-    WCHAR letter, mountpoint[260], devname[3];
+    WCHAR letter;
     HANDLE mgr;
     DWORD returned = 0;
     BOOL ok;
@@ -357,17 +365,23 @@ static BOOL try_set_mount_point_via_unix_path( const WCHAR *link, const WCHAR *t
     mgr = CreateFileW( L"\\\\.\\MountPointManager", 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
                        NULL, OPEN_EXISTING, 0, NULL );
     if (mgr == INVALID_HANDLE_VALUE) return FALSE;
-    ok = DeviceIoControl( mgr, IOCTL_MOUNTMGR_QUERY_UNIX_PATH, (LPVOID)target,
-                          lstrlenW( target ) * sizeof(WCHAR), mountpoint,
-                          sizeof(mountpoint), &returned, NULL );
-    CloseHandle( mgr );
-    if (!ok || !mountpoint[0]) return FALSE;
+    /* Ask mountmgr to mount the volume at the letter itself: it
+     * owns the dosdevices mirroring (NT symlink + filesystem
+     * symlink to the live unix mount point), which a plain
+     * DefineDosDeviceW here cannot create. */
+    {
+        struct mountmgr_mount_at_letter_params params;
 
-    TRACE( "mounting %s as %c: via unix path %s\n", debugstr_w(target), letter, debugstr_w(mountpoint) );
-    devname[0] = letter;
-    devname[1] = ':';
-    devname[2] = 0;
-    return DefineDosDeviceW( 0, devname, mountpoint );
+        params.letter = letter;
+        lstrcpynW( params.volume, target, ARRAY_SIZE(params.volume) );
+        ok = DeviceIoControl( mgr, IOCTL_MOUNTMGR_MOUNT_AT_LETTER, &params,
+                              sizeof(params), NULL, 0, &returned, NULL );
+    }
+    CloseHandle( mgr );
+    if (!ok) return FALSE;
+
+    TRACE( "mounting %s as %c: via mountmgr unix mount\n", debugstr_w(target), letter );
+    return TRUE;
 }
 
 /***********************************************************************

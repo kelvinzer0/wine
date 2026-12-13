@@ -97,6 +97,14 @@ extern NTSTATUS add_dos_device( int letter, const char *udi, const char *device,
 extern NTSTATUS remove_dos_device( int letter, const char *udi );
 extern NTSTATUS query_unix_path_for_volume_name( const WCHAR *name, WCHAR *out,
                                                  ULONG outsize, ULONG *written );
+extern NTSTATUS mount_guid_volume_at_letter( const WCHAR *name, WCHAR letter );
+
+/* Fork-private ioctl params (keep in sync with kernel32/volume.c). */
+struct mountmgr_mount_at_letter_params
+{
+    WCHAR letter;
+    WCHAR volume[64];
+};
 extern NTSTATUS query_unix_drive( void *buff, SIZE_T insize, SIZE_T outsize,
                                   IO_STATUS_BLOCK *iosb );
 

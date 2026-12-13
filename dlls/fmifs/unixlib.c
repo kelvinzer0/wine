@@ -420,6 +420,27 @@ static void update_dosdevices_symlinks( const char *device, const char *mountpoi
     closedir( dir );
 }
 
+/* Wine caches volume labels from a .windows-label file at the
+ * filesystem root. Write it (and let mountmgr re-read it on its
+ * next refresh) so the new label shows up instead of NO_LABEL. */
+static void write_windows_label( const char *mountpoint, const char *label )
+{
+    char path[PATH_MAX];
+    int fd;
+
+    if (!label || !label[0]) return;
+    snprintf( path, sizeof(path), "%s/.windows-label", mountpoint );
+    fd = open( path, O_WRONLY | O_CREAT | O_TRUNC, 0644 );
+    if (fd < 0)
+    {
+        ERR( "fmifs: cannot write %s: %s\n", path, strerror( errno ) );
+        return;
+    }
+    write( fd, label, strlen(label) );
+    write( fd, "\n", 1 );
+    close( fd );
+}
+
 /* Make sure the freshly formatted filesystem is mounted so that
  * subsequent file writes through Wine land in the real filesystem
  * (host kernel driver) instead of raw block offsets. Waits briefly
@@ -437,6 +458,7 @@ static void ensure_mounted( const char *device, const char *fstype, const char *
         if (find_mount_for_device( device, mountpoint, sizeof(mountpoint) ))
         {
             TRACE( "fmifs: %s already mounted at %s\n", device, mountpoint );
+            write_windows_label( mountpoint, label );
             update_dosdevices_symlinks( device, mountpoint );
             return;
         }
@@ -459,6 +481,7 @@ static void ensure_mounted( const char *device, const char *fstype, const char *
     if (mount( device, mp, fstype, 0, NULL ) == 0)
     {
         TRACE( "fmifs: mounted %s (%s) at %s\n", device, fstype, mp );
+        write_windows_label( mp, label );
         update_dosdevices_symlinks( device, mp );
     }
     else

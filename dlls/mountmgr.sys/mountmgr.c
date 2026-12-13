@@ -40,6 +40,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(mountmgr);
  * live mounted directory instead of an NT junction to a raw device. */
 #ifndef IOCTL_MOUNTMGR_QUERY_UNIX_PATH
 #define IOCTL_MOUNTMGR_QUERY_UNIX_PATH  CTL_CODE(MOUNTMGRCONTROLTYPE, 81, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_MOUNTMGR_MOUNT_AT_LETTER  CTL_CODE(MOUNTMGRCONTROLTYPE, 82, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #endif
 
 #define MIN_ID_LEN     4
@@ -592,6 +593,18 @@ static NTSTATUS WINAPI mountmgr_ioctl( DEVICE_OBJECT *device, IRP *irp )
                                                   irpsp->Parameters.DeviceIoControl.OutputBufferLength,
                                                   &written );
         if (!status) irp->IoStatus.Information = written;
+        break;
+    }
+    case IOCTL_MOUNTMGR_MOUNT_AT_LETTER:
+    {
+        struct mountmgr_mount_at_letter_params *params =
+            irp->AssociatedIrp.SystemBuffer;
+
+        irp->IoStatus.Information = 0;
+        if (irpsp->Parameters.DeviceIoControl.InputBufferLength < sizeof(*params))
+            status = STATUS_INVALID_PARAMETER;
+        else
+            status = mount_guid_volume_at_letter( params->volume, params->letter );
         break;
     }
     default:
