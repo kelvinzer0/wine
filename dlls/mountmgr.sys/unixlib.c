@@ -969,6 +969,14 @@ static NTSTATUS disk_read( void *args )
                 {
                     char vidpath[560];
                     char *slash = strrchr( resolved, '/' );
+                    const char *comp = slash ? slash + 1 : resolved;
+
+                    /* ATA host dirs (ata1, ata2, ...) in the path mean
+                     * a SATA-attached device; the per-device transport
+                     * file does not exist for sd devices on this kernel. */
+                    if (!params->transport[0] && comp[0] == 'a' && comp[1] == 't' &&
+                        comp[2] == 'a' && comp[3] >= '0' && comp[3] <= '9')
+                        strcpy( params->transport, "sata" );
 
                     n = snprintf( vidpath, sizeof(vidpath), "%s/idVendor", resolved );
                     if (n > 0 && n < (int)sizeof(vidpath) && access( vidpath, F_OK ) == 0)
@@ -984,6 +992,7 @@ static NTSTATUS disk_read( void *args )
                         snprintf( ppath, sizeof(ppath), "%s/idProduct", resolved );
                         read_sysfs_text( ppath, tmp, sizeof(tmp) );
                         params->usb_pid = (unsigned short)strtoul( tmp, NULL, 16 );
+                        strcpy( params->transport, "usb" );
                         break;
                     }
                     if (!slash || slash == resolved) break;
