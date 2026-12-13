@@ -2393,7 +2393,10 @@ static NTSTATUS get_volume_extent( struct disk_device *dev, DWORD *disk_number_o
         name.MaximumLength = sizeof(namebuf);
         if (IoGetDeviceObjectPointer( &name, FILE_READ_DATA, &file_obj, &obj )) continue;
         d = obj->DeviceExtension;
-        w2 = (d && d->type == DEVICE_HARDDISK) ? get_whole_disk_unix_device( d ) : NULL;
+        /* The \Device\HarddiskN object may be typed UNKNOWN rather
+         * than HARDDISK (creation path dependent), so do not gate
+         * on type here: its name number is what matters. */
+        w2 = d ? get_whole_disk_unix_device( d ) : NULL;
         {
             BOOL matched = w2 && !strcmp( w2, whole );
 
@@ -2419,10 +2422,46 @@ static NTSTATUS get_volume_extent( struct disk_device *dev, DWORD *disk_number_o
                 break;
             }
         }
+        if (!starting_offset && part_path)
+        {
+            /* Fall back to the partition index encoded in the unix
+             * device name (e.g. /dev/sdc2 -> partition 2, nvme0n1p2
+             * -> partition 2). This stays correct even when the node
+             * is stale after a layout rewrite (size query fails).
+             * Note devnum.PartitionNumber is a global HarddiskVolume
+             * index, not a per-disk partition index. */
+            const char *base = strrchr( part_path, '/' );
+            const char *p = base ? base + 1 : part_path;
+            const char *end = p + strlen( p );
+            unsigned int idx = 0;
+
+            while (end > p && isdigit( (unsigned char)end[-1] )) end--;
+            if (end > p && end < p + strlen( p ))
+            {
+                char prev = end[-1];
+
+                if ((prev == 'p' && (strstr( p, "nvme" ) || strstr( p, "mmcblk" ))) ||
+                    (isalpha( (unsigned char)prev ) &&
+                     (!strncmp( p, "sd", 2 ) || !strncmp( p, "vd", 2 ) || !strncmp( p, "xvd", 3 ))))
+                    idx = atoi( end );
+            }
+            if (idx >= 1 && idx <= count && idx <= 128)
+            {
+                unsigned char *e = layout + 48 + (size_t)(idx - 1) * 144;
+
+                starting_offset = *(ULONGLONG *)(e + 8);
+                if (!part_size) part_size = *(ULONGLONG *)(e + 16);
+            }
+        }
     }
     free( layout );
     free( whole );
 
+    TRACE( "volume extent type %d devnum %u partnum %u unix %s -> disk %u "
+           "offset %llu len %llu\n", dev->type, dev->devnum.DeviceNumber,
+           dev->devnum.PartitionNumber, dev->unix_device ? dev->unix_device : "(null)",
+           disk_number, (unsigned long long)starting_offset,
+           (unsigned long long)part_size );
     *disk_number_out = disk_number;
     *starting_offset_out = starting_offset;
     *partition_size_out = part_size;
