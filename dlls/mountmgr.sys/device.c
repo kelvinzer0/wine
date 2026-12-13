@@ -1258,6 +1258,8 @@ found:
 }
 
 /* remove a disk volume */
+static BOOL volume_device_node_exists( struct volume *volume );
+
 NTSTATUS remove_volume( const char *udi )
 {
     NTSTATUS status = STATUS_NO_SUCH_DEVICE;
@@ -1267,6 +1269,13 @@ NTSTATUS remove_volume( const char *udi )
     LIST_FOR_EACH_ENTRY( volume, &volumes_list, struct volume, entry )
     {
         if (!volume->udi || strcmp( udi, volume->udi )) continue;
+        if (volume_device_node_exists( volume ))
+        {
+            TRACE( "keeping volume for %s: device node still exists\n",
+                   volume->device->unix_device );
+            status = STATUS_SUCCESS;
+            break;
+        }
         set_volume_udi( volume, NULL );
         status = STATUS_SUCCESS;
         break;
@@ -1368,6 +1377,24 @@ done:
     return status;
 }
 
+/* Does the volume's unix device node still exist? Udisks emits
+ * remove+add pairs for the same device on partition-table
+ * changes (e.g. after CREATE_DISK/SET_DRIVE_LAYOUT writes);
+ * deleting the volume on the remove half loses its GUID mount
+ * point just as callers are polling for it. Caller holds
+ * device_section. */
+static BOOL volume_device_node_exists( struct volume *volume )
+{
+    struct get_mount_point_params params;
+    NTSTATUS status;
+
+    if (!volume->device || !volume->device->unix_device) return FALSE;
+    memset( &params, 0, sizeof(params) );
+    params.unix_device = volume->device->unix_device;
+    status = MOUNTMGR_CALL( get_mount_point, &params );
+    return status != STATUS_NO_SUCH_DEVICE;
+}
+
 /* remove an existing dos drive, by letter or udi */
 NTSTATUS remove_dos_device( int letter, const char *udi )
 {
@@ -1386,6 +1413,13 @@ NTSTATUS remove_dos_device( int letter, const char *udi )
         {
             if (!drive->volume->udi) continue;
             if (strcmp( udi, drive->volume->udi )) continue;
+            if (volume_device_node_exists( drive->volume ))
+            {
+                TRACE( "keeping volume for %s: device node still exists\n",
+                       drive->volume->device->unix_device );
+                status = STATUS_SUCCESS;
+                break;
+            }
             set_volume_udi( drive->volume, NULL );
         }
         else if (drive->drive != letter) continue;

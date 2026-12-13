@@ -1107,11 +1107,9 @@ static NTSTATUS get_mount_point( void *args )
 
     params->mount_point[0] = 0;
     if (!params->unix_device) return STATUS_INVALID_PARAMETER;
-    if (!stat( params->unix_device, &dev_st ))
-    {
-        want_rdev = dev_st.st_rdev;
-        have_rdev = S_ISBLK( dev_st.st_mode );
-    }
+    if (stat( params->unix_device, &dev_st )) return STATUS_NO_SUCH_DEVICE;
+    want_rdev = dev_st.st_rdev;
+    have_rdev = S_ISBLK( dev_st.st_mode );
     f = fopen( "/proc/mounts", "r" );
     if (!f) return STATUS_NOT_FOUND;
     while (fgets( line, sizeof(line), f ))
