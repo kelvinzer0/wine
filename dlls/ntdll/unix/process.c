@@ -1587,6 +1587,144 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
             break;
         }
 
+    case ProcessConsoleHostProcess:
+        len = sizeof(HANDLE);
+        if (size >= len)
+        {
+            if (!info) ret = STATUS_ACCESS_VIOLATION;
+            else *(HANDLE *)info = NULL;
+        }
+        else ret = STATUS_INFO_LENGTH_MISMATCH;
+        break;
+
+    case ProcessMitigationPolicy:
+        len = size;
+        if (size >= sizeof(ULONG))
+        {
+            if (!info) ret = STATUS_ACCESS_VIOLATION;
+            else
+            {
+                ULONG policy = *(ULONG *)info;
+
+                memset( info, 0, size );
+                *(ULONG *)info = policy;
+            }
+        }
+        else ret = STATUS_INFO_LENGTH_MISMATCH;
+        break;
+
+    case ProcessProtectionInformation:
+        len = sizeof(UCHAR);
+        if (size >= len)
+        {
+            if (!info) ret = STATUS_ACCESS_VIOLATION;
+            else *(UCHAR *)info = 0;
+        }
+        else ret = STATUS_INFO_LENGTH_MISMATCH;
+        break;
+
+    case ProcessTelemetryIdInformation:
+        len = sizeof(GUID);
+        if (size >= len)
+        {
+            if (!info) ret = STATUS_ACCESS_VIOLATION;
+            else memset( info, 0, len );
+        }
+        else ret = STATUS_INFO_LENGTH_MISMATCH;
+        break;
+
+    case ProcessPowerThrottlingState:
+        len = sizeof(ULONG) * 2;
+        if (size >= len)
+        {
+            if (!info) ret = STATUS_ACCESS_VIOLATION;
+            else memset( info, 0, len );
+        }
+        else ret = STATUS_INFO_LENGTH_MISMATCH;
+        break;
+
+    case ProcessSequenceNumber:
+    {
+        ULONG64 seq = 0;
+
+        len = sizeof(ULONG64);
+        if (size < len) { ret = STATUS_INFO_LENGTH_MISMATCH; break; }
+        if (!info) { ret = STATUS_ACCESS_VIOLATION; break; }
+        SERVER_START_REQ( get_process_info )
+        {
+            req->handle = wine_server_obj_handle( handle );
+            if (!(ret = wine_server_call( req ))) seq = reply->pid;
+        }
+        SERVER_END_REQ;
+        if (!ret) *(ULONG64 *)info = seq;
+        break;
+    }
+
+    case ProcessCommandLineInformation:
+        len = sizeof(void *);
+        if (size < len) { ret = STATUS_INFO_LENGTH_MISMATCH; break; }
+        if (!info) { ret = STATUS_ACCESS_VIOLATION; break; }
+        if (handle == NtCurrentProcess())
+        {
+            *(void **)info = NtCurrentTeb()->ProcessEnvironmentBlock->ProcessParameters;
+        }
+        else
+        {
+            /* Build a minimal parameters block whose CommandLine
+             * field points at a wide copy of /proc/<pid>/cmdline
+             * (single reusable buffer; callers copy it out). */
+            static RTL_USER_PROCESS_PARAMETERS *fake_params;
+            static SIZE_T fake_size;
+            unsigned int pid = 0;
+            char path[64];
+            FILE *fp;
+            WCHAR *ambient;
+            SIZE_T need, i, count = 0;
+
+            SERVER_START_REQ( get_process_info )
+            {
+                req->handle = wine_server_obj_handle( handle );
+                if (!(ret = wine_server_call( req ))) pid = reply->pid;
+            }
+            SERVER_END_REQ;
+            if (ret) break;
+
+            snprintf( path, sizeof(path), "/proc/%u/cmdline", pid );
+            fp = fopen( path, "r" );
+            if (!fp) { ret = STATUS_ACCESS_DENIED; break; }
+            {
+                static char narrow[65536];
+                size_t nb = fread( narrow, 1, sizeof(narrow) - 1, fp );
+                fclose( fp );
+                while (nb && narrow[nb-1] == '\0') nb--;
+                need = offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) +
+                       sizeof(UNICODE_STRING) + (nb + 1) * sizeof(WCHAR);
+                if (need > fake_size)
+                {
+                    free( fake_params );
+                    fake_params = malloc( need );
+                    fake_size = need;
+                }
+                if (!fake_params) { ret = STATUS_NO_MEMORY; break; }
+                memset( fake_params, 0, fake_size );
+                ambient = (WCHAR *)((char *)fake_params +
+                                    offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) +
+                                    sizeof(UNICODE_STRING));
+                for (i = 0; i < nb; i++)
+                {
+                    WCHAR wc = narrow[i] ? (WCHAR)(unsigned char)narrow[i] : L' ';
+                    if (wc == L' ' && count && ambient[count-1] == L' ') continue;
+                    ambient[count++] = wc;
+                }
+                while (count && ambient[count-1] == L' ') count--;
+                fake_params->CommandLine.Length = (USHORT)(count * sizeof(WCHAR));
+                fake_params->CommandLine.MaximumLength = (USHORT)((count + 1) * sizeof(WCHAR));
+                fake_params->CommandLine.Buffer = ambient;
+                *(void **)info = fake_params;
+            }
+        }
+        break;
+
     default:
         FIXME("(%p,info_class=%d,%p,0x%08x,%p) Unknown information class\n",
               handle, class, info, size, ret_len );

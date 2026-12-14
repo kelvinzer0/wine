@@ -3676,10 +3676,45 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
         if (size >= len)
         {
             if (!info) ret = STATUS_ACCESS_VIOLATION;
-            else memcpy( info, &sci, len);
+            else
+            {
+#ifdef linux
+                FILE *fp;
+                unsigned long long cached = 0, buffers = 0, total = 0, faults = 0;
+                char line[64];
+
+                if ((fp = fopen( "/proc/meminfo", "r" )))
+                {
+                    unsigned long long value;
+                    while (fgets( line, sizeof(line), fp ))
+                    {
+                        if (sscanf( line, "MemTotal: %llu kB", &value ) == 1) total = value * 1024;
+                        else if (sscanf( line, "Cached: %llu kB", &value ) == 1) cached = value * 1024;
+                        else if (sscanf( line, "Buffers: %llu kB", &value ) == 1) buffers = value * 1024;
+                    }
+                    fclose( fp );
+                }
+                if ((fp = fopen( "/proc/vmstat", "r" )))
+                {
+                    while (fgets( line, sizeof(line), fp ))
+                    {
+                        unsigned long long value;
+                        if (sscanf( line, "pgfault %llu", &value ) == 1) faults = value;
+                    }
+                    fclose( fp );
+                }
+                sci.CurrentSize = cached + buffers;
+                sci.PeakSize = sci.CurrentSize;
+                sci.PageFaultCount = (ULONG)faults;
+                sci.MinimumWorkingSet = 204800;
+                sci.MaximumWorkingSet = total ? total : 1413120;
+                sci.CurrentSizeIncludingTransitionInPages = sci.CurrentSize;
+                sci.PeakSizeIncludingTransitionInPages = sci.PeakSize;
+#endif
+                memcpy( info, &sci, len );
+            }
         }
         else ret = STATUS_INFO_LENGTH_MISMATCH;
-        FIXME("info_class SYSTEM_CACHE_INFORMATION\n");
         break;
     }
 

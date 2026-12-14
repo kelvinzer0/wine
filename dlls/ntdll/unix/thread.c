@@ -2490,6 +2490,28 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
         return status;
     }
 
+    case ThreadIoPriority:
+    {
+        ULONG priority = 2; /* IoPriorityNormal */
+
+        if (length < sizeof(priority)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!data) return STATUS_ACCESS_VIOLATION;
+        *(ULONG *)data = priority;
+        if (ret_len) *ret_len = sizeof(priority);
+        return STATUS_SUCCESS;
+    }
+
+    case ThreadPagePriority:
+    {
+        ULONG priority = 3; /* MemoryPriorityNormal */
+
+        if (length < sizeof(priority)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (!data) return STATUS_ACCESS_VIOLATION;
+        *(ULONG *)data = priority;
+        if (ret_len) *ret_len = sizeof(priority);
+        return STATUS_SUCCESS;
+    }
+
     case ThreadIdealProcessorEx:
     {
         PROCESSOR_NUMBER *number = data;
@@ -2756,6 +2778,13 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
         return STATUS_NOT_SUPPORTED;
 #endif
     }
+
+    case ThreadIoPriority:
+    case ThreadPagePriority:
+        /* Accepted and ignored: no per-thread I/O/page priority
+         * enforcement exists in the unix backend. */
+        if (length != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+        return STATUS_SUCCESS;
 
     case ThreadBasicInformation:
     case ThreadTimes:

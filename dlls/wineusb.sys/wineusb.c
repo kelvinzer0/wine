@@ -405,6 +405,22 @@ static void get_compatible_ids(const struct usb_device *device, struct string_bu
     append_id(buffer, L"");
 }
 
+static void get_container_id(const struct usb_device *device, struct string_buffer *buffer)
+{
+    /* No persisted container identity exists on the unix side;
+     * derive a stable GUID from the device identity fields. */
+    unsigned int hash = (unsigned int)device->vendor << 16 | device->product;
+
+    hash ^= (unsigned int)device->revision * 2654435761u;
+    hash ^= (unsigned int)device->busnum << 8 | device->portnum;
+    hash *= 16777619u;
+    append_id(buffer, L"{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+              hash, device->vendor, device->revision,
+              (hash >> 8) & 0xff, hash & 0xff, device->product & 0xff,
+              (device->product >> 8) & 0xff, device->busnum, device->portnum,
+              device->interface_index & 0xff, (device->usbver >> 8) & 0xff);
+}
+
 static NTSTATUS query_id(struct usb_device *device, IRP *irp, BUS_QUERY_ID_TYPE type)
 {
     struct string_buffer buffer = {0};
@@ -427,6 +443,14 @@ static NTSTATUS query_id(struct usb_device *device, IRP *irp, BUS_QUERY_ID_TYPE 
 
         case BusQueryCompatibleIDs:
             get_compatible_ids(device, &buffer);
+            break;
+
+        case BusQueryDeviceSerialNumber:
+            append_id(buffer, L"");
+            break;
+
+        case BusQueryContainerID:
+            get_container_id(device, &buffer);
             break;
 
         default:

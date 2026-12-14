@@ -3022,6 +3022,21 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
         irp->IoStatus.Information = 0;
         status = STATUS_SUCCESS;
         break;
+    case IOCTL_DISK_PERFORMANCE:
+    {
+        if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(DISK_PERFORMANCE))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else
+        {
+            /* No per-disk I/O counters are tracked; report zeros
+             * (a just-booted disk) instead of NOT_SUPPORTED so
+             * polling callers (LibreHardwareMonitor) work. */
+            memset( irp->AssociatedIrp.SystemBuffer, 0, sizeof(DISK_PERFORMANCE) );
+            irp->IoStatus.Information = sizeof(DISK_PERFORMANCE);
+            status = STATUS_SUCCESS;
+        }
+        break;
+    }
     case IOCTL_DISK_IS_WRITABLE:
     {
         char *unixdev = get_whole_disk_unix_device( dev );
