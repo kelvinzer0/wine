@@ -1666,7 +1666,7 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         if (!info) { ret = STATUS_ACCESS_VIOLATION; break; }
         if (handle == NtCurrentProcess())
         {
-            *(void **)info = NtCurrentTeb()->ProcessEnvironmentBlock->ProcessParameters;
+            *(void **)info = RtlGetCurrentPeb()->ProcessParameters;
         }
         else
         {
