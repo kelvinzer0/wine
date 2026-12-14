@@ -4447,7 +4447,7 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
 
     module = load_driver( driver_name, keyname );
     if (!module)
-        return STATUS_DLL_INIT_FAILED;
+        return STATUS_INVALID_IMAGE_FORMAT;
 
     driver_object->DriverSection = find_ldr_module( module );
     driver_object->DriverStart = ((LDR_DATA_TABLE_ENTRY *)driver_object->DriverSection)->DllBase;
