@@ -765,6 +765,15 @@ static unsigned int release_volume( struct volume *volume )
         assert( !volume->udi );
         list_remove( &volume->entry );
         if (volume->mount) delete_mount_point( volume->mount );
+        /* Unmount volumes this process mounted on demand. */
+        if (volume->unix_mount && !strncmp( volume->unix_mount, "/run/wine-mnt/", 14 ))
+        {
+            struct dismount_params params = {0};
+
+            params.unix_device = volume->device->unix_device;
+            params.unix_mount = volume->unix_mount;
+            MOUNTMGR_CALL( dismount, &params );
+        }
         delete_disk_device( volume->device );
         free( volume->unix_mount );
         free( volume );
@@ -1623,6 +1632,20 @@ NTSTATUS mount_guid_volume_at_letter( const WCHAR *name, WCHAR letter_ch )
     if (!volume) goto done;
 
     refresh_volume_mount( volume );
+    /* A partition freshly formatted by a Windows app may not be mounted
+     * by the host yet. Mount it on demand so the drive letter can serve
+     * file I/O, then continue with the mount point. */
+    if (!volume->unix_mount || !strncmp( volume->unix_mount, "/dev/", 5 ))
+    {
+        struct mount_volume_params params = {0};
+
+        params.unix_device = volume->device->unix_device;
+        if (!MOUNTMGR_CALL( mount_volume, &params ) && params.mount_point[0])
+        {
+            free( volume->unix_mount );
+            volume->unix_mount = strdup( params.mount_point );
+        }
+    }
     /* Only mount when the volume currently resolves to a mounted
      * directory; a raw block device path cannot serve file I/O. */
     if (!volume->unix_mount || !strncmp( volume->unix_mount, "/dev/", 5 )) goto done;
@@ -2286,12 +2309,11 @@ static NTSTATUS get_drive_layout_ex( struct disk_device *dev, unsigned char *buf
         DWORD num_entries = *(DWORD *)(hdr + 80);
         DWORD entry_size = *(DWORD *)(hdr + 84);
         unsigned char *entries;
-        DWORD needed, i;
+        DWORD needed, i, used = 0;
+        static const unsigned char zero_guid[16];
 
         if (!entry_size) entry_size = 128;
         if (entry_size < 128 || entry_size > 4096 || num_entries > 1024) goto done;
-        needed = 48 + num_entries * 144;
-        if (outlen < needed) { status = STATUS_BUFFER_TOO_SMALL; goto done; }
 
         entries = malloc( (size_t)num_entries * entry_size );
         if (!entries) { status = STATUS_NO_MEMORY; goto done; }
@@ -2302,20 +2324,28 @@ static NTSTATUS get_drive_layout_ex( struct disk_device *dev, unsigned char *buf
         params.disk_size = NULL;
         if (MOUNTMGR_CALL( disk_read, &params )) { free( entries ); goto done; }
 
+        /* Only used entries are reported, like Windows: the output size is
+         * based on them, so a 4096-byte caller buffer works with 128 slots. */
+        for (i = 0; i < num_entries; i++)
+            if (memcmp( entries + (size_t)i * entry_size, zero_guid, sizeof(zero_guid) )) used++;
+        needed = 48 + used * 144;
+        if (outlen < needed) { free( entries ); status = STATUS_BUFFER_TOO_SMALL; goto done; }
+
         memset( buf, 0, needed );
         *(DWORD *)(buf + 0) = PARTITION_STYLE_GPT;
-        *(DWORD *)(buf + 4) = num_entries;
         memcpy( buf + 8, hdr + 56, 16 );                                   /* DiskId */
         *(ULONGLONG *)(buf + 24) = *(ULONGLONG *)(hdr + 40) * 512;          /* StartingUsableOffset */
         *(ULONGLONG *)(buf + 32) = (*(ULONGLONG *)(hdr + 48) >= *(ULONGLONG *)(hdr + 40))
             ? (*(ULONGLONG *)(hdr + 48) - *(ULONGLONG *)(hdr + 40) + 1) * 512 : 0;
-        *(DWORD *)(buf + 40) = num_entries;                                 /* MaxPartitionCount */
         for (i = 0; i < num_entries; i++)
         {
             unsigned char *e = entries + (size_t)i * entry_size;
-            unsigned char *dst = buf + 48 + (size_t)i * 144;
+            unsigned char *dst;
             ULONGLONG first = *(ULONGLONG *)(e + 32), last = *(ULONGLONG *)(e + 40);
+            DWORD n = *(DWORD *)(buf + 4);
 
+            if (!memcmp( e, zero_guid, sizeof(zero_guid) )) continue;
+            dst = buf + 48 + (size_t)n * 144;
             *(DWORD *)dst = PARTITION_STYLE_GPT;
             *(ULONGLONG *)(dst + 8) = first * 512;
             *(ULONGLONG *)(dst + 16) = (last >= first) ? (last - first + 1) * 512 : 0;
@@ -2324,9 +2354,12 @@ static NTSTATUS get_drive_layout_ex( struct disk_device *dev, unsigned char *buf
             memcpy( dst + 48, e + 16, 16 );                                 /* PartitionId */
             *(ULONGLONG *)(dst + 64) = *(ULONGLONG *)(e + 48);              /* Attributes */
             memcpy( dst + 72, e + 56, 72 );                                 /* Name */
+            *(DWORD *)(buf + 4) = n + 1;
         }
+        *(DWORD *)(buf + 40) = num_entries;                                 /* MaxPartitionCount */
+        TRACE( "GPT layout: %u entries, %u used\n", num_entries, *(DWORD *)(buf + 4) );
         free( entries );
-        *info_len = needed;
+        *info_len = 48 + *(DWORD *)(buf + 4) * 144;
         status = STATUS_SUCCESS;
     }
     else if (sectors[510] == 0x55 && sectors[511] == 0xAA)                  /* MBR */
@@ -2353,6 +2386,20 @@ static NTSTATUS get_drive_layout_ex( struct disk_device *dev, unsigned char *buf
             dst[34] = (e[1] != 0);                                          /* RecognizedPartition */
             *(DWORD *)(dst + 36) = *(DWORD *)(e + 8);                       /* HiddenSectors */
         }
+        *info_len = needed;
+        status = STATUS_SUCCESS;
+    }
+    else
+    {
+        /* No partition table: Windows reports an empty RAW layout with
+         * success, not an error. Disk tools (e.g. SSD MPTools) rely on
+         * being able to address the PhysicalDrive of a blank disk. */
+        const DWORD needed = 48;
+
+        if (outlen < needed) { status = STATUS_BUFFER_TOO_SMALL; goto done; }
+        memset( buf, 0, needed );
+        *(DWORD *)(buf + 0) = 2; /* PARTITION_STYLE_RAW */
+        *(DWORD *)(buf + 4) = 0;
         *info_len = needed;
         status = STATUS_SUCCESS;
     }

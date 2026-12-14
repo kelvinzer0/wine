@@ -38,6 +38,8 @@
 #include <scsi/sg.h>
 #endif
 #include <sys/stat.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #ifdef HAVE_SYS_STATFS_H
 #include <sys/statfs.h>
 #endif
@@ -523,6 +525,8 @@ static NTSTATUS dismount( void *args )
     status = ntdll_unmount_device( fd, params->unix_mount );
 
     close( fd );
+    if (!status && params->unix_mount && !strncmp( params->unix_mount, "/run/wine-mnt/", 14 ))
+        rmdir( params->unix_mount );
     return status;
 }
 
@@ -1096,18 +1100,17 @@ static void unescape_mount_field( char *s )
     *w = 0;
 }
 
-static NTSTATUS get_mount_point( void *args )
+static NTSTATUS find_mount_point( const char *unix_device, char *out, size_t outlen )
 {
-    struct get_mount_point_params *params = args;
     struct stat dev_st;
     FILE *f;
     char line[1024];
     dev_t want_rdev = 0;
     int have_rdev = 0;
 
-    params->mount_point[0] = 0;
-    if (!params->unix_device) return STATUS_INVALID_PARAMETER;
-    if (stat( params->unix_device, &dev_st )) return STATUS_NO_SUCH_DEVICE;
+    out[0] = 0;
+    if (!unix_device) return STATUS_INVALID_PARAMETER;
+    if (stat( unix_device, &dev_st )) return STATUS_NO_SUCH_DEVICE;
     want_rdev = dev_st.st_rdev;
     have_rdev = S_ISBLK( dev_st.st_mode );
     f = fopen( "/proc/mounts", "r" );
@@ -1118,18 +1121,72 @@ static NTSTATUS get_mount_point( void *args )
         struct stat st;
 
         if (sscanf( line, "%255s %511s", src, mnt ) != 2) continue;
-        if (!strcmp( src, params->unix_device ) ||
+        if (!strcmp( src, unix_device ) ||
             (have_rdev && !stat( src, &st ) && S_ISBLK( st.st_mode ) && st.st_rdev == want_rdev))
         {
             unescape_mount_field( mnt );
-            snprintf( params->mount_point, sizeof(params->mount_point), "%s", mnt );
+            snprintf( out, outlen, "%s", mnt );
             fclose( f );
-            TRACE( "mount point for %s: %s\n", params->unix_device, mnt );
+            TRACE( "mount point for %s: %s\n", unix_device, mnt );
             return STATUS_SUCCESS;
         }
     }
     fclose( f );
     return STATUS_NOT_FOUND;
+}
+
+static NTSTATUS get_mount_point( void *args )
+{
+    struct get_mount_point_params *params = args;
+
+    return find_mount_point( params->unix_device, params->mount_point, sizeof(params->mount_point) );
+}
+
+/* Mount a volume that the host has not mounted yet (e.g. a partition
+ * freshly formatted by a Windows application) at /run/wine-mnt/<device>,
+ * so a drive letter can serve file I/O for it. */
+static NTSTATUS mount_volume( void *args )
+{
+    struct mount_volume_params *params = args;
+    struct stat st;
+    char dir[256], name[128], *p, *base;
+    pid_t pid;
+    int status;
+
+    params->mount_point[0] = 0;
+    if (!params->unix_device) return STATUS_INVALID_PARAMETER;
+    if (!find_mount_point( params->unix_device, params->mount_point, sizeof(params->mount_point) ))
+        return STATUS_SUCCESS;
+
+    if (stat( params->unix_device, &st ) || !S_ISBLK( st.st_mode )) return STATUS_NO_SUCH_DEVICE;
+
+    base = strrchr( params->unix_device, '/' );
+    base = base ? base + 1 : (char *)params->unix_device;
+    snprintf( name, sizeof(name), "%s", base );
+    for (p = name; *p; p++)
+        if (!isalnum( (unsigned char)*p ) && *p != '.' && *p != '_' && *p != '-') *p = '_';
+
+    if (mkdir( "/run/wine-mnt", 0755 ) && errno != EEXIST) return errno_to_status( errno );
+    snprintf( dir, sizeof(dir), "/run/wine-mnt/%s", name );
+    if (mkdir( dir, 0755 ) && errno != EEXIST) return errno_to_status( errno );
+
+    {
+        char *const argv[] = { (char *)"mount", (char *)params->unix_device, dir, NULL };
+        char *const envp[] = { NULL };
+
+        if (posix_spawn( &pid, "/bin/mount", NULL, NULL, argv, envp ))
+            return STATUS_ACCESS_DENIED;
+    }
+    while (waitpid( pid, &status, 0 ) < 0)
+        if (errno != EINTR) return errno_to_status( errno );
+    if (!WIFEXITED(status) || WEXITSTATUS(status))
+    {
+        rmdir( dir );
+        return STATUS_ACCESS_DENIED;
+    }
+    snprintf( params->mount_point, sizeof(params->mount_point), "%s", dir );
+    TRACE( "mounted %s at %s\n", params->unix_device, dir );
+    return STATUS_SUCCESS;
 }
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
@@ -1163,6 +1220,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     disk_read,
     disk_write,
     get_mount_point,
+    mount_volume,
 };
 
 C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
