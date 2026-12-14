@@ -2249,10 +2249,18 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
     /* Wine may expose several PhysicalDriveN devices for one
      * physical disk (whole-disk device plus per-partition
      * devices), all reporting the identical USB descriptor.
-     * Synthesize only the first (lowest) one per serial, which
-     * is also the PhysicalDrive index mountmgr extents report. */
+     * Synthesize only the first (lowest) one per disk identity
+     * (vendor+product+VID/PID+size, plus serial when both sides
+     * report one), which is also the PhysicalDrive index
+     * mountmgr extents report. */
     {
-        char seen_serials[16][64];
+        struct seen_disk
+        {
+            char vendor[64], product[64], serial[64];
+            unsigned short vid, pid;
+            unsigned long long size;
+        };
+        struct seen_disk seen[16];
         unsigned int seen_count = 0;
 
     for (i = 0; i < 16; i++)
@@ -2312,26 +2320,46 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
         if (desc->SerialNumberOffset && desc->SerialNumberOffset < returned)
             serial = (const char *)desc + desc->SerialNumberOffset;
 
-        if (serial && serial[0])
         {
+            ULONGLONG disk_size = 0;
+            DWORD br_size = 0;
             unsigned int s;
             BOOL duplicate = FALSE;
+            const char *vstr = vendor ? vendor : "";
+            const char *pstr = product ? product : "";
+            const char *sstr = serial ? serial : "";
 
+            DeviceIoControl( handle, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &disk_size,
+                             sizeof(disk_size), &br_size, NULL );
             for (s = 0; s < seen_count; s++)
-                if (!strcmp( seen_serials[s], serial )) duplicate = TRUE;
+            {
+                if (!strcmp( seen[s].vendor, vstr ) && !strcmp( seen[s].product, pstr ) &&
+                    seen[s].vid == usb_vid && seen[s].pid == usb_pid &&
+                    disk_size && seen[s].size == disk_size &&
+                    (!strcmp( seen[s].serial, sstr ) || !seen[s].serial[0] || !sstr[0]))
+                    duplicate = TRUE;
+            }
             if (duplicate)
             {
-                TRACE( "skipping duplicate PhysicalDrive%u (serial %s)\n", i, serial );
+                TRACE( "skipping duplicate PhysicalDrive%u (%s %s serial %s size %llu)\n",
+                       i, vstr, pstr, sstr, disk_size );
                 CloseHandle( handle );
                 continue;
             }
-            if (seen_count < ARRAY_SIZE(seen_serials))
+            if (seen_count < ARRAY_SIZE(seen))
             {
-                size_t slen = strlen( serial );
+                struct seen_disk *e = &seen[seen_count];
+                size_t n;
 
-                if (slen >= sizeof(seen_serials[0])) slen = sizeof(seen_serials[0]) - 1;
-                memcpy( seen_serials[seen_count], serial, slen );
-                seen_serials[seen_count][slen] = 0;
+                n = strlen( vstr ); if (n >= sizeof(e->vendor)) n = sizeof(e->vendor) - 1;
+                memcpy( e->vendor, vstr, n ); e->vendor[n] = 0;
+                n = strlen( pstr ); if (n >= sizeof(e->product)) n = sizeof(e->product) - 1;
+                memcpy( e->product, pstr, n ); e->product[n] = 0;
+                n = strlen( sstr ); if (n >= sizeof(e->serial)) n = sizeof(e->serial) - 1;
+                memcpy( e->serial, sstr, n ); e->serial[n] = 0;
+                e->vid = usb_vid;
+                e->pid = usb_pid;
+                e->size = disk_size;
                 seen_count++;
             }
         }
@@ -2434,7 +2462,7 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
                                           L"disk", loc, L"SCSI", NULL, 0, pdpath, devnum );
         }
     }
-    } /* seen_serials block */
+    } /* seen[] dedupe block */
 }
 
 HDEVINFO WINAPI SetupDiGetClassDevsExW(const GUID *class, PCWSTR enumstr, HWND parent, DWORD flags,

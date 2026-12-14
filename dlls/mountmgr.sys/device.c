@@ -2721,14 +2721,14 @@ static NTSTATUS get_volume_extent( struct disk_device *dev, DWORD *disk_number_o
         if (idx >= 1 && idx <= count && idx <= 128)
             idx_entry = layout + 48 + (size_t)(idx - 1) * 144;
 
-        /* Prefer the name-index entry when it is consistent with
-         * the measured partition size (size-only matching can pick
-         * a different same-sized partition); otherwise scan by
-         * size; otherwise fall back to the name-index entry. */
-        if (idx_entry && (!part_size || *(ULONGLONG *)(idx_entry + 16) == part_size))
+        /* The layout entry is authoritative for both offset and
+         * length. The measured node size can be stale after a
+         * layout rewrite (kernel rescan deferred while the drive
+         * is open/mounted), which must not override the table. */
+        if (idx_entry)
         {
             starting_offset = *(ULONGLONG *)(idx_entry + 8);
-            if (!part_size) part_size = *(ULONGLONG *)(idx_entry + 16);
+            if (*(ULONGLONG *)(idx_entry + 16)) part_size = *(ULONGLONG *)(idx_entry + 16);
         }
         else
         {
@@ -2741,11 +2741,6 @@ static NTSTATUS get_volume_extent( struct disk_device *dev, DWORD *disk_number_o
                     starting_offset = *(ULONGLONG *)(e + 8);
                     break;
                 }
-            }
-            if (!starting_offset && idx_entry)
-            {
-                starting_offset = *(ULONGLONG *)(idx_entry + 8);
-                if (!part_size) part_size = *(ULONGLONG *)(idx_entry + 16);
             }
         }
     }
