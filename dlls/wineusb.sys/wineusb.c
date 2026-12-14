@@ -446,7 +446,7 @@ static NTSTATUS query_id(struct usb_device *device, IRP *irp, BUS_QUERY_ID_TYPE 
             break;
 
         case BusQueryDeviceSerialNumber:
-            append_id(buffer, L"");
+            append_id(&buffer, L"");
             break;
 
         case BusQueryContainerID:

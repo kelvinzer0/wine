@@ -1668,7 +1668,7 @@ NTSTATUS mount_guid_volume_at_letter( const WCHAR *name, WCHAR letter_ch )
     serial = volume->device->disk_serial ? strdup( volume->device->disk_serial ) : NULL;
     mnt = strdup( volume->unix_mount );
     status = set_volume_info( volume, drive, udev, mnt, volume->device->type,
-                              &volume->guid, volume->label, serial );
+                              &volume->guid, NULL, serial );
     free( udev );
     free( serial );
     free( mnt );
