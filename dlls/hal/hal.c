@@ -173,9 +173,38 @@ ULONG WINAPI HalGetBusData(BUS_DATA_TYPE BusDataType, ULONG BusNumber, ULONG Slo
 
 ULONG WINAPI HalGetBusDataByOffset(BUS_DATA_TYPE BusDataType, ULONG BusNumber, ULONG SlotNumber, PVOID Buffer, ULONG Offset, ULONG Length)
 {
-    FIXME("(%u %lu %lu %p %lu %lu) stub!\n", BusDataType, BusNumber, SlotNumber, Buffer, Offset, Length);
-    /* Claim that there is no such bus */
-    return 0;
+    WCHAR path[128];
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK iosb;
+    HANDLE handle;
+    NTSTATUS status;
+    LARGE_INTEGER pos;
+    ULONG device, function, read = 0;
+
+    TRACE("(%u %lu %lu %p %lu %lu)\n", BusDataType, BusNumber, SlotNumber, Buffer, Offset, Length);
+
+    if (BusDataType != PCIConfiguration || !Buffer || !Length) return 0;
+
+    /* PCI_SLOT_NUMBER: device in bits 0-4, function in bits 5-7 */
+    device = SlotNumber & 0x1f;
+    function = (SlotNumber >> 5) & 0x7;
+    swprintf(path, 128, L"Z:\\sys\\bus\\pci\\devices\\0000:%02x:%02x.%x\\config",
+             (unsigned int)BusNumber, (unsigned int)device, (unsigned int)function);
+
+    if (!RtlDosPathNameToNtPathName_U(path, &name, NULL, NULL)) return 0;
+    InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    status = NtCreateFile(&handle, GENERIC_READ, &attr, &iosb, NULL, 0,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                          FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    RtlFreeUnicodeString(&name);
+    if (status) return 0;
+
+    pos.QuadPart = Offset;
+    status = NtReadFile(handle, NULL, NULL, NULL, &iosb, Buffer, Length, &pos, NULL);
+    if (!status) read = iosb.Information;
+    NtClose(handle);
+    return read;
 }
 
 BOOLEAN WINAPI HalTranslateBusAddress(INTERFACE_TYPE InterfaceType, ULONG BusNumber, PHYSICAL_ADDRESS BusAddress,
