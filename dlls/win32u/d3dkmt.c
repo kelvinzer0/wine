@@ -969,6 +969,13 @@ NTSTATUS WINAPI NtGdiDdDDIDestroyDevice( const D3DKMT_DESTROYDEVICE *desc )
     return STATUS_SUCCESS;
 }
 
+typedef struct _D3DKMT_ADAPTERADDRESS
+{
+    UINT BusNumber;
+    UINT DeviceNumber;
+    UINT FunctionNumber;
+} D3DKMT_ADAPTERADDRESS;
+
 /******************************************************************************
  *           NtGdiDdDDIQueryAdapterInfo    (win32u.@)
  */
@@ -981,6 +988,32 @@ NTSTATUS WINAPI NtGdiDdDDIQueryAdapterInfo( D3DKMT_QUERYADAPTERINFO *desc )
 
     switch (desc->Type)
     {
+    case KMTQAITYPE_ADAPTERADDRESS:
+    {
+        D3DKMT_ADAPTERADDRESS *value = desc->pPrivateDriverData;
+        struct d3dkmt_adapter *adapter = get_d3dkmt_adapter( desc->hAdapter );
+        struct vulkan_physical_device *physical_device;
+        VkPhysicalDeviceProperties2 properties2 = {0};
+        VkPhysicalDeviceIDProperties id = {0};
+        VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus = {0};
+
+        if (!adapter || !(physical_device = adapter->physical_device))
+            return STATUS_INVALID_PARAMETER;
+        if (desc->PrivateDriverDataSize < sizeof(*value))
+            return STATUS_INVALID_PARAMETER;
+
+        properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        pci_bus.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+        id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        properties2.pNext = &pci_bus;
+        pci_bus.pNext = &id;
+        physical_device->instance->p_vkGetPhysicalDeviceProperties2KHR( physical_device->host.physical_device,
+                                                                       &properties2 );
+        value->BusNumber = pci_bus.pciBus;
+        value->DeviceNumber = pci_bus.pciDevice;
+        value->FunctionNumber = pci_bus.pciFunction;
+        return STATUS_SUCCESS;
+    }
     case KMTQAITYPE_CHECKDRIVERUPDATESTATUS:
     {
         BOOL *value = desc->pPrivateDriverData;
@@ -1244,6 +1277,7 @@ struct vk_physdev_info
 {
     VkPhysicalDeviceProperties2 properties2;
     VkPhysicalDeviceIDProperties id;
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci_bus;
     VkPhysicalDeviceMemoryProperties mem_properties;
 };
 
@@ -1274,8 +1308,10 @@ BOOL get_vulkan_gpus( struct list *gpus )
         struct vulkan_physical_device *physical_device = instance->physical_devices + i;
 
         devinfo[i].id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        devinfo[i].pci_bus.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+        devinfo[i].pci_bus.pNext = &devinfo[i].id;
         devinfo[i].properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-        devinfo[i].properties2.pNext = &devinfo[i].id;
+        devinfo[i].properties2.pNext = &devinfo[i].pci_bus;
 
         instance->p_vkGetPhysicalDeviceProperties2KHR( physical_device->host.physical_device, &devinfo[i].properties2 );
         instance->p_vkGetPhysicalDeviceMemoryProperties( physical_device->host.physical_device, &devinfo[i].mem_properties );
