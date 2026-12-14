@@ -3024,15 +3024,29 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
         break;
     case IOCTL_DISK_PERFORMANCE:
     {
-        if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(DISK_PERFORMANCE))
+        /* DISK_PERFORMANCE is not defined in Wine headers; layout
+         * matches the Windows struct (56 bytes). */
+        struct disk_performance
+        {
+            LARGE_INTEGER BytesRead;
+            LARGE_INTEGER BytesWritten;
+            LARGE_INTEGER ReadTime;
+            LARGE_INTEGER WriteTime;
+            LARGE_INTEGER IdleTime;
+            ULONG ReadCount;
+            ULONG WriteCount;
+            LARGE_INTEGER QueryTime;
+        };
+
+        if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(struct disk_performance))
             status = STATUS_BUFFER_TOO_SMALL;
         else
         {
             /* No per-disk I/O counters are tracked; report zeros
              * (a just-booted disk) instead of NOT_SUPPORTED so
              * polling callers (LibreHardwareMonitor) work. */
-            memset( irp->AssociatedIrp.SystemBuffer, 0, sizeof(DISK_PERFORMANCE) );
-            irp->IoStatus.Information = sizeof(DISK_PERFORMANCE);
+            memset( irp->AssociatedIrp.SystemBuffer, 0, sizeof(struct disk_performance) );
+            irp->IoStatus.Information = sizeof(struct disk_performance);
             status = STATUS_SUCCESS;
         }
         break;
