@@ -1258,7 +1258,8 @@ static HRESULT WINAPI InternetBindInfo_GetBindString(IInternetBindInfo *iface,
 
         return hres;
     }
-    case BINDSTRING_URL: {
+    case BINDSTRING_URL:
+    case BINDSTRING_ROOTDOC_URL: {
         DWORD size = (SysStringLen(This->url)+1) * sizeof(WCHAR);
 
         if(!ppwzStr || !pcElFetched)

@@ -145,7 +145,8 @@ HRESULT WINAPI DXGID3D10CreateDevice(HMODULE d3d10core, IDXGIFactory *factory, I
     TRACE("d3d10core %p, factory %p, adapter %p, flags %#x, feature_levels %p, level_count %u, device %p.\n",
             d3d10core, factory, adapter, flags, feature_levels, level_count, device);
 
-    if (flags & ~D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+    /* SINGLETHREADED is a performance hint only; nothing to do for it. */
+    if (flags & ~(D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED))
         FIXME("Ignoring flags %#x.\n", flags);
 
     if (TRACE_ON(dxgi))
