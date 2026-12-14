@@ -362,8 +362,8 @@ static BOOL try_set_mount_point_via_unix_path( const WCHAR *link, const WCHAR *t
     else return FALSE;
     if (!((letter >= 'A' && letter <= 'Z') || (letter >= 'a' && letter <= 'z'))) return FALSE;
 
-    mgr = CreateFileW( L"\\\\.\\MountPointManager", 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                       NULL, OPEN_EXISTING, 0, NULL );
+    mgr = CreateFileW( L"\\\\.\\MountPointManager", GENERIC_READ | GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
     if (mgr == INVALID_HANDLE_VALUE) return FALSE;
     /* Ask mountmgr to mount the volume at the letter itself: it
      * owns the dosdevices mirroring (NT symlink + filesystem
