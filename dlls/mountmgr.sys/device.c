@@ -3197,6 +3197,23 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
         /* The device object exists, so media is present. */
         status = STATUS_SUCCESS;
         break;
+    case SMART_RCV_DRIVE_DATA:
+    {
+        struct smart_rcv_params params;
+        char *unixdev = get_whole_disk_unix_device( dev );
+
+        params.unix_device = unixdev;
+        params.input = irp->AssociatedIrp.SystemBuffer;
+        params.output = irp->AssociatedIrp.SystemBuffer;
+        params.input_size = irpsp->Parameters.DeviceIoControl.InputBufferLength;
+        params.output_size = irpsp->Parameters.DeviceIoControl.OutputBufferLength;
+        params.ret_size = 0;
+        if (unixdev) status = MOUNTMGR_CALL( smart_rcv_drive_data, &params );
+        else status = STATUS_INVALID_DEVICE_REQUEST;
+        irp->IoStatus.Information = params.ret_size;
+        free( unixdev );
+        break;
+    }
     case IOCTL_SCSI_PASS_THROUGH:
     case IOCTL_ATA_PASS_THROUGH:
     case IOCTL_ATA_PASS_THROUGH_DIRECT:

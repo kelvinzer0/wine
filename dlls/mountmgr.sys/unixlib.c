@@ -888,6 +888,78 @@ done:
     return status;
 }
 
+/* Forward SMART_RCV_DRIVE_DATA to the Linux SG_IO ATA pass-through
+ * interface: the SENDCMDINPARAMS IDEREGS become an ATA PASS-THROUGH (16)
+ * command with a one-sector PIO data-in transfer. */
+static NTSTATUS smart_rcv_drive_data( void *args )
+{
+    struct smart_rcv_params *params = args;
+    const unsigned char *in = params->input;
+    unsigned char *out = params->output;
+    NTSTATUS status;
+    int fd;
+
+    params->ret_size = 0;
+    if (!params->unix_device || !in || !out) return STATUS_INVALID_PARAMETER;
+    /* SENDCMDINPARAMS: cBufferSize at 0, IDEREGS at 4, bDriveNumber at 12 */
+    if (params->input_size < 12 || params->output_size < 12) return STATUS_BUFFER_TOO_SMALL;
+
+    fd = open( params->unix_device, O_RDWR | O_NONBLOCK );
+    if (fd < 0) fd = open( params->unix_device, O_RDONLY | O_NONBLOCK );
+    if (fd < 0) return errno_to_status( errno );
+
+#ifdef HAVE_SCSI_SG_H
+    {
+        unsigned char data[512], sense[64], cdb[16];
+        sg_io_hdr_t cmd;
+
+        memset( cdb, 0, sizeof(cdb) );
+        cdb[0] = 0x85;      /* ATA PASS-THROUGH (16) */
+        cdb[1] = 4 << 1;    /* protocol: PIO data-in */
+        cdb[2] = 0x01;      /* T_LENGTH: one sector */
+        cdb[4] = in[4];     /* features */
+        cdb[6] = in[5];     /* sector count */
+        cdb[8] = in[6];     /* sector number */
+        cdb[10] = in[7];    /* cylinder low */
+        cdb[12] = in[8];    /* cylinder high */
+        cdb[13] = in[9];    /* drive head */
+        cdb[14] = in[10];   /* command */
+
+        memset( &cmd, 0, sizeof(cmd) );
+        cmd.interface_id = 'S';
+        cmd.dxfer_direction = SG_DXFER_FROM_DEV;
+        cmd.dxfer_len = sizeof(data);
+        cmd.dxferp = data;
+        cmd.cmd_len = sizeof(cdb);
+        cmd.cmdp = cdb;
+        cmd.sbp = sense;
+        cmd.mx_sb_len = sizeof(sense);
+        cmd.timeout = 10000;
+
+        if (ioctl( fd, SG_IO, &cmd ))
+            status = errno_to_status( errno );
+        else
+        {
+            unsigned int len = params->output_size < 12 + sizeof(data) ?
+                                params->output_size : 12 + sizeof(data);
+
+            /* SENDCMDOUTPARAMS: cBufferSize, DRIVERSTATUS, then SMART data */
+            memset( out, 0, len );
+            pass_wr32( out, sizeof(data) );
+            out[4] = 0;          /* bDriverError: command completed */
+            out[5] = cmd.status; /* bIDEStatus */
+            memcpy( out + 12, data, len - 12 );
+            params->ret_size = len;
+            status = STATUS_SUCCESS;
+        }
+    }
+#else
+    status = STATUS_NOT_SUPPORTED;
+#endif
+    close( fd );
+    return status;
+}
+
 static void read_sysfs_text( const char *path, char *buf, size_t size )
 {
     int fd = open( path, O_RDONLY );
@@ -1217,6 +1289,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     delete_credential,
     enumerate_credentials,
     disk_pass_through,
+    smart_rcv_drive_data,
     disk_read,
     disk_write,
     get_mount_point,

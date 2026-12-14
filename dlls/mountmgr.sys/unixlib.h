@@ -153,6 +153,16 @@ struct disk_pass_params
     int wow64;
 };
 
+struct smart_rcv_params
+{
+    const char *unix_device;
+    const void *input;
+    void *output;
+    unsigned int input_size;
+    unsigned int output_size;
+    unsigned int ret_size;
+};
+
 struct disk_read_params
 {
     const char *unix_device;
@@ -262,6 +272,7 @@ enum mountmgr_funcs
     unix_delete_credential,
     unix_enumerate_credentials,
     unix_disk_pass_through,
+    unix_smart_rcv_drive_data,
     unix_disk_read,
     unix_disk_write,
     unix_get_mount_point,
