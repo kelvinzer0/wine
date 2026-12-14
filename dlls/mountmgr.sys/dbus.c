@@ -362,6 +362,41 @@ static void udisks2_get_drive_info( const char *drive_name, DBusMessageIter *dic
     }
 }
 
+/* Whole-disk block devices (no partition suffix) for the disk
+ * families get_whole_disk_unix_device() knows how to strip back
+ * to a whole disk. Raw disks without a filesystem or partition
+ * table (e.g. a bare SSD) have neither a UUID nor removable
+ * media, so no volume would ever be created for them and they
+ * get no PhysicalDrive number at all. */
+static BOOL is_whole_disk_path( const char *device )
+{
+    const char *p = device;
+
+    if (!strncmp( p, "/dev/sd", 7 ))
+    {
+        p += 7;
+        if (!*p) return FALSE;
+        while (isalpha( (unsigned char)*p )) p++;
+        return *p == 0;
+    }
+    if (!strncmp( p, "/dev/nvme", 9 ))
+    {
+        p += 9;
+        while (isdigit( (unsigned char)*p )) p++;
+        if (*p != 'n') return FALSE;
+        p++;
+        while (isdigit( (unsigned char)*p )) p++;
+        return *p == 0;
+    }
+    if (!strncmp( p, "/dev/mmcblk", 11 ))
+    {
+        p += 11;
+        while (isdigit( (unsigned char)*p )) p++;
+        return *p == 0;
+    }
+    return FALSE;
+}
+
 static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMessageIter *block )
 {
     DBusMessageIter iter, variant, paths, string;
@@ -442,6 +477,12 @@ static void udisks2_add_device( const char *udi, DBusMessageIter *dict, DBusMess
     {
         if (removable) queue_device_op( ADD_DOS_DEVICE, udi, device, mount_point, drive_type, guid_ptr, id, label, NULL );
         else if (guid_ptr) queue_device_op( ADD_VOLUME, udi, device, mount_point, DEVICE_HARDDISK_VOL, guid_ptr, id, label, NULL );
+        /* Raw whole disk (no filesystem, no UUID, non-removable):
+           give it a volume of its own so it receives a
+           PhysicalDrive number; disk tools that pass through
+           ATA/SCSI commands (e.g. SSD MPTools) address real
+           hardware this way, including unpartitioned disks. */
+        else if (is_whole_disk_path( device )) queue_device_op( ADD_DOS_DEVICE, udi, device, mount_point, DEVICE_UNKNOWN, NULL, id, label, NULL );
     }
 }
 
