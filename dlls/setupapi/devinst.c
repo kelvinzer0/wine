@@ -2367,7 +2367,11 @@ static void SETUPDI_EnumerateUsbDiskInterfaces( struct DeviceInfoSet *set,
 
         CloseHandle( handle );
 
-        if (usb_only)
+        /* USB descriptors always get the USB topology, even when
+         * enumerated through the DISK interface class pass:
+         * creating a second SCSI-enumerator child for the same
+         * disk makes clients (Rufus) list it twice. */
+        if (usb_only || desc->BusType == BusTypeUsb)
         {
             /* Mirror the real Windows PnP topology for a composite USB
              * mass-storage device: USB parent (usbccgp service) ->

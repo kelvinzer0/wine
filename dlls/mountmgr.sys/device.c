@@ -1806,6 +1806,7 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
         BOOL removable = FALSE;
         char vendor[64] = "", product[64] = "";
         unsigned short usb_vid = 0, usb_pid = 0;
+        const char *serial_str = device->disk_serial;
         char *unixdev = get_whole_disk_unix_device( device );
         DWORD len = sizeof(*descriptor);
 
@@ -1829,13 +1830,33 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
                 usb_vid = params.usb_vid;
                 usb_pid = params.usb_pid;
             }
+            /* Partition devices created from dosdevices scans may
+             * have no disk serial of their own; report the whole
+             * disk's serial so every PhysicalDriveN handle for the
+             * same physical disk identifies identically. */
+            if (!serial_str || !serial_str[0])
+            {
+                struct volume *vol;
+
+                LIST_FOR_EACH_ENTRY( vol, &volumes_list, struct volume, entry )
+                {
+                    struct disk_device *d = vol->device;
+
+                    if (d && d->unix_device && !strcmp( d->unix_device, unixdev ) &&
+                        d->disk_serial && d->disk_serial[0])
+                    {
+                        serial_str = d->disk_serial;
+                        break;
+                    }
+                }
+            }
             free( unixdev );
         }
         TRACE( "storage descriptor: bus %d removable %d vendor %s product %s vid %04x pid %04x\n",
                bus_type, removable, vendor, product, usb_vid, usb_pid );
         if (vendor[0]) len += strlen( vendor ) + 1;
         if (product[0]) len += strlen( product ) + 1;
-        if (device->disk_serial) len += strlen( device->disk_serial ) + 1;
+        if (serial_str && serial_str[0]) len += strlen( serial_str ) + 1;
 
         if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(STORAGE_DESCRIPTOR_HEADER))
             status = STATUS_INVALID_PARAMETER;
@@ -1876,11 +1897,11 @@ static NTSTATUS query_property( struct disk_device *device, IRP *irp )
                 offset += strlen( product ) + 1;
             }
             else descriptor->ProductIdOffset = 0;
-            if (!device->disk_serial) descriptor->SerialNumberOffset = 0;
+            if (!serial_str || !serial_str[0]) descriptor->SerialNumberOffset = 0;
             else
             {
                 descriptor->SerialNumberOffset = offset;
-                strcpy( (char *)descriptor + offset, device->disk_serial );
+                strcpy( (char *)descriptor + offset, serial_str );
             }
             /* Private channel to our setupapi synthesis: pack the real
              * USB VID/PID into the descriptor tail padding (unused when
