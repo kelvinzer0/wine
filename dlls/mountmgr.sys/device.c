@@ -2944,9 +2944,13 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
     case IOCTL_DISK_GET_DRIVE_GEOMETRY_EX:
     {
         DISK_GEOMETRY_EX info;
-        DWORD len = min( sizeof(info), irpsp->Parameters.DeviceIoControl.OutputBufferLength );
-
-        FIXME("The DISK_PARTITION_INFO and DISK_DETECTION_INFO structures will not be filled\n");
+        unsigned char *out = irp->AssociatedIrp.SystemBuffer;
+        DWORD outlen = irpsp->Parameters.DeviceIoControl.OutputBufferLength;
+        DWORD len = min( sizeof(info), outlen );
+        DWORD base = offsetof( DISK_GEOMETRY_EX, Data );
+        unsigned char *layout = NULL;
+        unsigned int layout_len = 0;
+        DWORD part_count = 0, part_bytes = 0;
 
         info.Geometry.Cylinders.QuadPart = 10000;
         info.Geometry.MediaType = (dev->devnum.DeviceType == FILE_DEVICE_DISK) ? FixedMedia : RemovableMedia;
@@ -2968,8 +2972,32 @@ static NTSTATUS WINAPI disk_ioctl( DEVICE_OBJECT *device, IRP *irp )
             }
         }
         info.Data[0]  = 0;
-        memcpy( irp->AssociatedIrp.SystemBuffer, &info, len );
-        irp->IoStatus.Information = len;
+        memcpy( out, &info, len );
+
+        /* Rufus and other tools read the partition style/count from the
+         * PARTITION_INFORMATION_EX array stored in Data[] right after the
+         * geometry, followed by DISK_DETECTION_INFO. Fill both from the
+         * same layout reported by IOCTL_DISK_GET_DRIVE_LAYOUT_EX. */
+        layout = malloc( 48 + 128 * 144 );
+        if (layout && !get_drive_layout_ex( dev, layout, 48 + 128 * 144, &layout_len ) && layout_len >= 48)
+        {
+            part_count = *(DWORD *)(layout + 4);
+            part_bytes = part_count * 144;
+            if (outlen > base)
+            {
+                DWORD copy = min( part_bytes, outlen - base );
+                memset( out + base, 0, outlen - base );
+                memcpy( out + base, layout + 48, copy );
+                if (outlen >= base + part_bytes + 8)
+                {
+                    *(DWORD *)(out + base + part_bytes) = 1;     /* DETECTION_TYPE_DISK */
+                    *(DWORD *)(out + base + part_bytes + 4) = 2; /* DetectIoctl */
+                }
+            }
+        }
+        free( layout );
+        irp->IoStatus.Information = min( outlen, base + part_bytes + 24 );
+        if (irp->IoStatus.Information < len) irp->IoStatus.Information = len;
         status = STATUS_SUCCESS;
         break;
     }
